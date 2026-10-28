@@ -29,8 +29,16 @@ on:
       fast-track:
         description: >-
           Who skipped the tests of the entry and why ("login: reason") when its pull request was fast-tracked (see
-          fast-track.yml); then `suites` is `[]`. Empty otherwise
+          fast-track.yml); then `suites`, `cheap` and `jobs` are `[]`. Empty otherwise
         value: ${{ jobs.plan.outputs.fast-track }}
+      cheap:
+        description: >-
+          JSON list of the cheap jobs the controller runs (a policy job of kind cheap with a workflow) that the entry needs;
+          `[]` when the policy has none
+        value: ${{ jobs.plan.outputs.cheap }}
+      jobs:
+        description: JSON list of the cheap jobs and the suites the entry needs together
+        value: ${{ jobs.plan.outputs.jobs }}
 
 permissions: {}
 
@@ -45,6 +53,8 @@ jobs:
       checks: read  # and its E2E check
     outputs:
       suites: ${{ steps.fast.outputs.fast == 'true' && '[]' || steps.suites.outputs.suites }}
+      cheap: ${{ steps.fast.outputs.fast == 'true' && '[]' || steps.suites.outputs.cheap }}
+      jobs: ${{ steps.fast.outputs.fast == 'true' && '[]' || steps.suites.outputs.jobs }}
       fast-track: ${{ steps.fast.outputs.detail }}
     steps:
       # The queue entry itself (the merged result) with its history, to list what changed against the base.
