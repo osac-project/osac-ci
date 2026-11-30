@@ -10,6 +10,7 @@ from helpers import ROOT
 pytestmark = pytest.mark.unit
 ACTION = ROOT / ".github" / "actions" / "manual-status" / "action.yml"
 DECIDE = ROOT / ".github" / "workflows" / "e2e-pr-decide.yml"
+COMMENT = ROOT / ".github" / "workflows" / "e2e-pr-comment.yml"
 
 
 def load(path: Path) -> dict:
@@ -70,3 +71,26 @@ def test_the_decision_and_the_result_edit_the_comment_with_the_workflows_own_tok
         step = next(s for s in wf["jobs"][job]["steps"] if s.get("uses") == "$/.github/actions/manual-comment")
         assert step["with"]["edit-token"] == "${{ github.token }}"
         assert step["with"]["github-token"] == "${{ steps.app-token.outputs.token }}", "the app still creates it"
+
+
+def callers() -> list[tuple[str, dict]]:
+    """Each place that refreshes the status block: the job's name and the step that makes its app token."""
+    found = []
+    for path in (DECIDE, COMMENT):
+        for name, job in load(path)["jobs"].items():
+            steps = job.get("steps", [])
+            if any(s.get("uses", "").endswith("/actions/manual-status") for s in steps):
+                token = next(s for s in steps if str(s.get("uses", "")).startswith("actions/create-github-app-token"))
+                found.append((f"{path.name}:{name}", token["with"]))
+    return found
+
+
+def test_every_refresh_of_the_status_block_can_read_the_code_owner_teams() -> None:
+    """The code owners row says who approved could not be checked when the token cannot read the members of a team, as
+    it did on osac #2569 after the auto-merge job refreshed the block."""
+    found = callers()
+    assert {name for name, _ in found} == {"e2e-pr-decide.yml:auto-merge", "e2e-pr-comment.yml:comment"}
+    for name, token in found:
+        assert token.get("permission-members") == "read", f"{name}: the token has no members read"
+        contents = str(token.get("permission-contents", ""))
+        assert "read" in contents or "write" in contents, f"{name}: the token cannot read CODEOWNERS"

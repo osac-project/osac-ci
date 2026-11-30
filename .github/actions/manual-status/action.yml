@@ -11,7 +11,9 @@ description: >-
 # through an environment variable, never through the script text.
 inputs:
   github-token:
-    description: Token of the OSAC CI app (pull requests write, issues write, checks read)
+    description: >-
+      Token of the OSAC CI app (pull requests write, issues write, checks read; contents read for the CODEOWNERS of the base
+      branch and members read for who is in a code owner team, else the code owners row says who approved could not be checked)
     required: true
   edit-token:
     description: >-

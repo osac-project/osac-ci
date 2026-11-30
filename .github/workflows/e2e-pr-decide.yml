@@ -601,6 +601,7 @@ jobs:
           permission-contents: write
           permission-checks: read  # the status block of the control comment reads the check runs
           permission-issues: write  # and edits the comment
+          permission-members: read  # and who is in a code owner team, for its code owners row (else "could not be checked")
       # `$/` is this workflow's own repository at the exact commit the caller pinned. Not turned on when a person said no
       # (auto-merge turned off, or the pull request taken out of the merge queue, after the approval) or asked for changes.
       - uses: $/.github/actions/auto-merge
