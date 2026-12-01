@@ -40,14 +40,26 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
+        self.reported_files: int | None = None  # changed_files of the pull request; -1: not given
+        self.renames: dict[str, str] = {}  # new name -> old name
         self.list_status = 200  # what listing the workflow runs answers
         self.ends_when_cancelled = True
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if method == "GET" and path == "/repos/o/r/pulls/7":
-            return Response(200, {"state": self.state, "head": {"sha": self.head}, "user": {"login": self.author}}, {})
+            pull: dict[str, Any] = {"state": self.state, "head": {"sha": self.head}, "user": {"login": self.author}}
+            if self.reported_files is not None:
+                pull["changed_files"] = self.reported_files if self.reported_files >= 0 else None
+            else:
+                pull["changed_files"] = len(self.files)
+            if pull["changed_files"] is None:
+                del pull["changed_files"]
+            return Response(200, pull, {})
         if method == "GET" and path == "/repos/o/r/pulls/7/files":
-            return Response(200, [{"filename": f} for f in self.files], {})
+            entries: list[dict[str, str]] = [{"filename": f} for f in self.files]
+            for new, old in self.renames.items():
+                entries.append({"filename": new, "previous_filename": old})
+            return Response(200, entries, {})
         if method == "GET" and path.startswith("/orgs/o/teams/ci-duty/memberships/"):
             return (
                 Response(200, {"state": "active"}, {}) if path.rsplit("/", 1)[1] in self.team else Response(404, {}, {})
@@ -131,6 +143,32 @@ def test_a_member_of_the_team_may_fast_track_an_ordinary_change() -> None:
 )
 def test_the_refusals(changes: dict[str, Any], words: str) -> None:
     assert words in (refused(**changes) or "")
+
+
+def test_a_list_of_files_that_is_not_the_whole_list_is_refused() -> None:
+    """GitHub lists at most 3000 files: a protected path may be among those left out."""
+    assert "not complete" in (refused(files_known=False) or "")
+
+
+@pytest.mark.parametrize("reported", [5000, -1])  # more than listed, and no total at all
+def test_a_pull_request_whose_listed_files_do_not_add_up_to_its_total_is_refused(reported: int) -> None:
+    gh = Gh()
+    gh.reported_files = reported
+    with pytest.raises(ValueError, match="not complete"):
+        go(gh)
+    assert gh.checks == [] and gh.cancelled == []
+
+
+def test_a_renamed_file_counts_once_in_the_total_but_both_names_are_checked() -> None:
+    gh = Gh(files=("src/a.go",))
+    gh.renames = {"src/b.go": ".github/workflows/old.yml"}  # moved out of a protected path
+    gh.reported_files = 2  # two entries, three names
+    with pytest.raises(ValueError, match="old.yml"):
+        go(gh)
+    ok = Gh(files=("src/a.go",))
+    ok.renames = {"src/b.go": "src/old.go"}
+    ok.reported_files = 2
+    assert "Fast track: skipped" in go(ok)
 
 
 def test_the_author_may_when_the_policy_allows_it_and_a_long_list_of_files_is_cut() -> None:

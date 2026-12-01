@@ -52,8 +52,11 @@ def refusal(
     team: str,
     allow_author: bool,
     protected: Sequence[str],
+    files_known: bool = True,
 ) -> str | None:
-    """Why this fast track is refused (a sentence the person reads), or None when it may go ahead. Pure."""
+    """Why this fast track is refused (a sentence the person reads), or None when it may go ahead. Pure.
+    ``files_known`` is False when the list of changed files is not the whole list (GitHub lists at most 3000, and a
+    protected path may be among the ones left out)."""
     if state != "open":
         return "the pull request is not open"
     if len(reason) < REASON_MIN:
@@ -62,6 +65,8 @@ def refusal(
         return f"{actor} is not in the {team} team, which is the only one that may fast-track"
     if actor == author and not allow_author:
         return "a person cannot fast-track their own pull request"
+    if not files_known:
+        return "the list of files it changes is not complete, so the protected paths cannot be checked"
     touched = sorted({f for f in files if any(matches(p, f) for p in protected)})
     if touched:
         shown = ", ".join(touched[:3]) + (f" and {len(touched) - 3} more" if len(touched) > 3 else "")
@@ -79,13 +84,17 @@ def _in_team(client: GitHubClient, org: str, team: str, login: str) -> bool:
     return response.data.get("state") == "active"
 
 
-def _files(client: GitHubClient, repo: str, number: int) -> list[str]:
+def _files(client: GitHubClient, repo: str, number: int) -> tuple[list[str], int]:
+    """The paths a pull request changes (a renamed file counts under both names) and how many files were listed (one
+    for each entry, however many names it has)."""
     files: list[str] = []
+    listed = 0
     for raw in paginate(client, f"/repos/{repo}/pulls/{number}/files"):
+        listed += 1
         files.append(str(raw["filename"]))
         if raw.get("previous_filename"):
             files.append(str(raw["previous_filename"]))
-    return files
+    return files, listed
 
 
 def _runs(client: GitHubClient, path: str, params: Mapping[str, str]) -> list[Mapping[str, Any]]:
@@ -179,16 +188,21 @@ def apply(
     user = pull.get("user")
     author = str(user.get("login", "")) if isinstance(user, Mapping) else ""
     why = clean_reason(reason)
+    is_open = pull.get("state") == "open"
+    files, listed = _files(client, repo, number) if is_open else ([], 0)
+    total = pull.get("changed_files")
     stop = refusal(
         actor=actor,
         in_team=_in_team(client, repo.split("/", 1)[0], rule.team, actor),
         author=author,
-        files=_files(client, repo, number) if pull.get("state") == "open" else (),
+        files=files,
         reason=why,
         state=str(pull.get("state")),
         team=rule.team,
         allow_author=rule.allow_author,
         protected=rule.protected_paths,
+        # the whole list: GitHub lists at most 3000 files, so compare with the total the pull request reports
+        files_known=not is_open or (isinstance(total, int) and not isinstance(total, bool) and listed == total),
     )
     if stop is not None:
         raise ValueError(f"fast track refused: {stop}")
