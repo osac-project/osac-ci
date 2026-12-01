@@ -89,12 +89,13 @@ def _in_team(client: GitHubClient, org: str, team: str, login: str) -> bool:
     return response.data.get("state") == "active"
 
 
-def _files(client: GitHubClient, repo: str, number: int) -> tuple[list[str], int]:
-    """The paths a pull request changes (a renamed file counts under both names) and how many files were listed (one
-    for each entry, however many names it has)."""
+def _files(client: GitHubClient, repo: str, base: str, head: str) -> tuple[list[str], int]:
+    """The paths that commit ``head`` changes against ``base`` (a renamed file counts under both names) and how many
+    files were listed (one for each entry, however many names it has). The comparison names the commit, so the files
+    are those of the commit the fast track is for, whatever is pushed to the pull request meanwhile."""
     files: list[str] = []
     listed = 0
-    for raw in paginate(client, f"/repos/{repo}/pulls/{number}/files"):
+    for raw in paginate(client, f"/repos/{repo}/compare/{check_sha(base)}...{check_sha(head)}", key="files"):
         listed += 1
         files.append(str(raw["filename"]))
         if raw.get("previous_filename"):
@@ -102,15 +103,11 @@ def _files(client: GitHubClient, repo: str, number: int) -> tuple[list[str], int
     return files, listed
 
 
-def _same_head(client: GitHubClient, repo: str, pull: Mapping[str, Any], sha: str, number: int) -> list[int]:
-    """The other open pull requests whose head is this commit (a branch opened against two base branches). Raises
-    ``ValueError`` when the branch of the head is not known: then it cannot be told."""
-    head = pull.get("head")
-    label = head.get("label") if isinstance(head, Mapping) else None
-    if not isinstance(label, str) or not label:
-        raise ValueError("fast track refused: the branch of the pull request is not known")
+def _same_head(client: GitHubClient, repo: str, sha: str, number: int) -> list[int]:
+    """The other open pull requests whose head is this commit (a branch opened against two base branches, or two
+    branches at one commit)."""
     found: list[int] = []
-    for raw in paginate(client, f"/repos/{repo}/pulls", params={"state": "open", "head": label}):
+    for raw in paginate(client, f"/repos/{repo}/pulls", params={"state": "open"}):
         other = raw.get("head")
         if isinstance(other, Mapping) and other.get("sha") == sha and raw.get("number") != number:
             found.append(int(raw["number"]))
@@ -209,16 +206,11 @@ def apply(
     author = str(user.get("login", "")) if isinstance(user, Mapping) else ""
     why = clean_reason(reason)
     is_open = pull.get("state") == "open"
-    files, listed = _files(client, repo, number) if is_open else ([], 0)
+    base = pull.get("base")
+    base_sha = check_sha(str(base.get("sha", ""))) if isinstance(base, Mapping) and is_open else ""
+    files, listed = _files(client, repo, base_sha, sha) if is_open else ([], 0)
     total = pull.get("changed_files")
-    shared: list[int] = []
-    if is_open:
-        # The files are those of the head at the moment they were listed: it must still be the commit the mark is for.
-        again = get(client, f"/repos/{repo}/pulls/{number}")
-        newer = again.get("head")
-        if not isinstance(newer, Mapping) or newer.get("sha") != sha:
-            raise ValueError("fast track refused: the pull request changed while it was checked, run it again")
-        shared = _same_head(client, repo, pull, sha, number)
+    shared = _same_head(client, repo, sha, number) if is_open else []
     stop = refusal(
         actor=actor,
         in_team=_in_team(client, repo.split("/", 1)[0], rule.team, actor),
