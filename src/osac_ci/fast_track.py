@@ -244,6 +244,23 @@ def apply(
     response = client.request("POST", f"/repos/{repo}/check-runs", body=body)
     if response.status not in (200, 201):
         raise GitHubError(response.status, f"writing the {CONTEXT} check failed")
+    # A pull request that took the commit as its head while the check was written would pass on it too: look again now
+    # that the check is there, and withdraw it (a newer check without the mark) when there is one.
+    if is_open and (late := _same_head(client, repo, sha, number)):
+        also = ", ".join(f"#{n}" for n in sorted(late)[:3])
+        withdrawn = f"Fast track withdrawn: {also} has the same head commit"
+        client.request(
+            "POST",
+            f"/repos/{repo}/check-runs",
+            body={
+                "name": CONTEXT,
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": "failure",
+                "output": {"title": withdrawn, "summary": f"Push a new commit, or close {also}, and fast-track again."},
+            },
+        )
+        raise ValueError(f"fast track refused: {withdrawn}")
     # From here the fast track stands: what goes wrong is said to the person, it does not undo anything.
     notes: list[str] = []
     try:

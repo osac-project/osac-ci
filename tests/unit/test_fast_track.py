@@ -41,6 +41,7 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
+        self.others_after_write: list[dict[str, Any]] = []  # open pull requests that appear when the check is written
         self.others: list[dict[str, Any]] = []  # other open pull requests, of any branch: {number, sha}
         self.compared: list[str] = []  # what was compared: "<base>...<head>"
         self.reported_files: int | None = None  # changed_files of the pull request; -1: not given
@@ -92,6 +93,8 @@ class Gh:
             if self.check_status != 201:
                 return Response(self.check_status, {"message": "no"}, {})
             self.checks.append({**body, "id": len(self.checks) + 1, "app": {"slug": "osac-ci"}})
+            self.others += self.others_after_write
+            self.others_after_write = []
             return Response(201, {}, {})
         if method == "GET" and path == "/repos/o/r/actions/runs":
             status = (params or {}).get("status")
@@ -172,6 +175,17 @@ def test_a_commit_that_is_the_head_of_two_open_pull_requests_is_refused() -> Non
     assert gh.checks == [] and gh.cancelled == []
     gh.others = [{"number": 10, "sha": OTHER}]
     assert "Fast track: skipped" in go(gh)
+
+
+def test_a_pull_request_that_takes_the_commit_while_the_check_is_written_withdraws_the_fast_track() -> None:
+    gh = Gh()
+    gh.others_after_write = [{"number": 9, "sha": HEAD}]
+    gh.ci_runs.append({"id": 31, "status": "completed"})
+    with pytest.raises(ValueError, match="withdrawn: #9"):
+        go(gh)
+    assert e2e(gh)["conclusion"] == "failure", "the newest check of the commit is not a pass"
+    assert e2e_check.fast_track_on(gh, "o/r", HEAD) is None  # type: ignore[arg-type]
+    assert gh.cancelled == [] and gh.rerun == [], "nothing was stopped or run again for a fast track that is withdrawn"
 
 
 def test_a_protected_path_on_a_later_page_of_the_comparison_is_found() -> None:
