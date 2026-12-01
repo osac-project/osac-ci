@@ -554,7 +554,9 @@ def _parser() -> argparse.ArgumentParser:
     ftrack.add_argument("--policy", type=Path, required=True)
     ftrack.add_argument("--repo", required=True, help="owner/name")
     ftrack.add_argument("--number", type=int, required=True, help="the pull request")
-    ftrack.add_argument("--actor", required=True, help="who runs it (github.actor of the run, never typed by a person)")
+    ftrack.add_argument(
+        "--actor", required=True, help="who runs it (github.triggering_actor of the run, never typed by a person)"
+    )
     ftrack.add_argument("--reason", required=True, help="why, in a few words (shown on the pull request)")
     ftrack.add_argument("--run-url", default="", help="link of the workflow run, the details link of the check")
 

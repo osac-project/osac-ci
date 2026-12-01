@@ -449,9 +449,12 @@ def test_one_job_watches_then_always_tells_the_check_and_stops_what_runs_after_t
     )
     assert token["if"] == "always()" and "create-github-app-token" in token["uses"]
     fast = "inputs.plan-result == 'success' && inputs.fast-track != ''"
-    assert entry["if"] == fast and entry["uses"] == "$/.github/actions/fast-track-entry"
+    assert entry["if"] == f"always() && {fast}" and entry["uses"] == "$/.github/actions/fast-track-entry"
+    assert entry["id"] == "fast-track", "the fallback reads how it ended"
     assert entry["with"]["detail"] == "${{ inputs.fast-track }}", "a fast-tracked entry says who and why"
-    assert finish["if"] == f"always() && !({fast})", "and then nothing else writes the check"
+    assert finish["if"] == f"always() && !({fast} && steps.fast-track.outcome == 'success')", (
+        "the fallback writes the check unless the fast track entry did, so a failed step leaves no entry waiting"
+    )
     assert finish["uses"] == "$/.github/actions/e2e-finish"
     assert finish["with"]["result"] == "${{ steps.verdict.outputs.result || 'cancelled' }}"
     assert (

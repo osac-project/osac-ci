@@ -367,7 +367,7 @@ fast_track:
 ```
 
 The caller is a workflow of the repository with a `workflow_dispatch` form that calls the shared one (see the header of
-`fast-track.yml`). The shared workflow runs only from the default branch, takes the person from `github.actor`, and refuses,
+`fast-track.yml`). The shared workflow runs only from the default branch, takes the person from `github.triggering_actor` (who started the run, or ran it again), and refuses,
 with the sentence the person reads in the log: a person who is not in the team, the author (unless allowed), a pull request
 that is not open, a reason of less than 5 characters, and a pull request that changes a protected path.
 
