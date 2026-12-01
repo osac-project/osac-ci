@@ -381,9 +381,11 @@ fast_track:
   allow_author: false        # a member may not fast-track a pull request they wrote (default)
   protected_paths: [".github/**", CODEOWNERS]   # a change to these is reviewed, never fast-tracked (the default)
   ci_workflow: ci.yml        # the repository's workflow that makes the CI check (default)
+  ci_check: CI               # optional: write the required CI check itself, so no CI run is needed (see 3)
 ```
 
-The caller is a workflow of the repository with a `workflow_dispatch` form that calls the shared one (see the header of
+The caller is a workflow of the repository with a `workflow_dispatch` form that calls the shared one (its job has `contents: read`,
+and `checks: write` and `actions: write` for the `CI` check; see the header of
 `fast-track.yml`). The shared workflow runs only from the default branch, takes the person from `github.triggering_actor` (who started the run, or ran it again), and refuses,
 with the sentence the person reads in the log: a person who is not in the team, the author (unless allowed), a pull request
 that is not open, a reason of less than 5 characters, a pull request that changes a protected path, a pull request whose
@@ -402,7 +404,19 @@ What it does, in this order:
    that check, so it is its own proof; a new commit of the pull request has no mark, and so no fast track. Nothing written
    afterwards replaces it (the suites it stops would end as Cancelled), and the decision starts no suites for the commit.
 2. It cancels the E2E suites that run as runs of their own for that pull request and commit.
-3. It stops the runs of the repository's CI workflow (`fast_track.ci_workflow`) for the commit and runs it again (not when its
+3. **With `fast_track.ci_check`** (the name of the required CI check, `CI` in osac) it writes that check itself, as passed, with
+   the same title as the `E2E` check, and does not run the CI workflow at all, so the pull request is ready for the merge queue
+   as soon as the form ends (and the review is there). The second step of the workflow (`fast-track-ci`) does it with the
+   workflow's **own token** (`github.token`), because the ruleset takes the check from GitHub Actions only and a check
+   written with the token of an app belongs to that app. It first reads the app's `E2E` check again (nothing is written for a
+   commit or a pull request that has no fast track), stops the runs of the CI workflow for the commit and waits for them to
+   end (a run that ends later would write its own `CI` check over this one; a run that does not end in 60 seconds, or cannot
+   be stopped, writes nothing), and leaves the check alone when the newest run already passed. The caller gives the job
+   `checks: write` and `actions: write` (a called job cannot have more than its caller gives it, so change the pin and the
+   permissions in one pull request). It is the same power as any workflow of the repository has with its token, behind the
+   same team rule as the rest of the fast track.
+
+   **Without it** the fast track stops the runs of the repository's CI workflow (`fast_track.ci_workflow`) for the commit and runs it again (not when its
    newest run already passed: there is nothing to skip then, and `CI` would only wait for the tests a second time). The workflow
    asks `fast-track-check` in its `plan` job and skips every test when the pull request is fast-tracked, so the `CI` check
    passes. Without that step in the workflow the `CI` check is not affected (see below). The `Jira reference` check is not a

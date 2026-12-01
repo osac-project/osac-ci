@@ -560,6 +560,15 @@ def _parser() -> argparse.ArgumentParser:
     ftrack.add_argument("--reason", required=True, help="why, in a few words (shown on the pull request)")
     ftrack.add_argument("--run-url", default="", help="link of the workflow run, the details link of the check")
 
+    fci = sub.add_parser(
+        "fast-track-ci",
+        help="write the required CI check of a fast-tracked pull request, with the workflow's own token",
+    )
+    fci.add_argument("--policy", type=Path, required=True)
+    fci.add_argument("--repo", required=True, help="owner/name")
+    fci.add_argument("--number", type=int, required=True, help="the pull request")
+    fci.add_argument("--run-url", default="", help="link of the workflow run, the details link of the check")
+
     fcheck = sub.add_parser(
         "fast-track-check",
         help="say whether a pull request, or the pull request of a merge queue entry, is fast-tracked (prints JSON)",
@@ -899,6 +908,19 @@ def main(argv: list[str] | None = None) -> int:
             said = fast_track.apply(
                 build_client(), args.repo, args.number, args.actor, args.reason, load_policy(args.policy), args.run_url
             )
+        except (GitHubError, KeyError, PolicyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 3
+        print(f"Fast track: {said}")
+        return 0
+
+    if args.command == "fast-track-ci":
+        try:
+            policy = load_policy(args.policy)
+            if policy.fast_track is None or policy.fast_track.ci_check is None:
+                print("Fast track: the policy has no fast_track.ci_check, so the CI workflow runs again instead")
+                return 0
+            said = fast_track.write_ci(build_client(), args.repo, args.number, policy, args.run_url)
         except (GitHubError, KeyError, PolicyError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 3

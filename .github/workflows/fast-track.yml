@@ -14,6 +14,8 @@
 #       uses: osac-project/osac-ci/.github/workflows/fast-track.yml@<sha>
 #       permissions:
 #         contents: read
+#         checks: write   # the CI check, when the policy has fast_track.ci_check (it is written with this job's own token)
+#         actions: write  # and the runs of the CI workflow that still go for the commit are stopped
 #       with:
 #         number: ${{ inputs.number }}
 #         reason: ${{ inputs.reason }}
@@ -24,9 +26,12 @@
 # and the person is `github.triggering_actor` (who started the run, or who ran it again: a re-run keeps `github.actor`
 # as the first person, who may be in the team when the one who re-ran it is not): the team check, the author rule and
 # the protected files are in fast_track.py. The
-# `E2E` check of the commit passes with the person and the reason in its title, the CI workflow of the repository
-# (`fast_track.ci_workflow`) is stopped and run again (its plan asks fast-track-check and skips its tests), and the merge
-# queue plan skips the entry's tests (e2e-queue-plan.yml). A fast track is for one commit: a new commit has none.
+# `E2E` check of the commit passes with the person and the reason in its title. The `CI` check is written as passed too
+# when the policy names it (`fast_track.ci_check`, with this job's own token: a check of GitHub Actions, the source the
+# ruleset requires), after the runs of the CI workflow for the commit are stopped, so the pull request is ready for the
+# merge queue at once; without that key the CI workflow of the repository (`fast_track.ci_workflow`) is stopped and run
+# again (its plan asks fast-track-check and skips its tests). The merge queue plan skips the entry's tests
+# (e2e-queue-plan.yml). A fast track is for one commit: a new commit has none.
 name: Fast track
 
 on:
@@ -63,6 +68,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      checks: write  # the CI check (fast_track.ci_check), written with this token and not the app's
+      actions: write  # stop the runs of the CI workflow for the commit
     steps:
       # The default branch of the calling repository, for the policy only (the run is from that branch already).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -87,5 +94,14 @@ jobs:
           number: ${{ inputs.number }}
           actor: ${{ github.triggering_actor }}
           reason: ${{ inputs.reason }}
+          policy-file: ${{ github.workspace }}/${{ inputs.policy-file }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # The CI check, when the policy names it. After the step above: it fails (and this one does not run) for anyone the
+      # first one refused, and it reads the E2E check of the app again before it writes anything.
+      - uses: $/.github/actions/fast-track-ci
+        with:
+          github-token: ${{ github.token }}
+          repo: ${{ github.repository }}
+          number: ${{ inputs.number }}
           policy-file: ${{ github.workspace }}/${{ inputs.policy-file }}
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

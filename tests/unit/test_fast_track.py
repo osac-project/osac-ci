@@ -3,6 +3,7 @@ who and why, the CI workflow is stopped and run again, and the merge queue entry
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,6 +19,13 @@ HEAD = "a" * 40
 OTHER = "b" * 40
 BASE = "d" * 40
 REASON = "Production is down, the fix was reviewed in chat"
+POLICY_CI = parse_policy("""
+version: 1
+repo: o/r
+fast_track: {team: ci-duty, ci_check: CI}
+jobs:
+  vmaas: {kind: e2e, check: "E2E / VMaaS", suite: vmaas}
+""")
 POLICY = parse_policy("""
 version: 1
 repo: o/r
@@ -41,6 +49,7 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
+        self.ci_write_status = 201  # what writing a check that is not E2E answers
         self.list_after_write_fails = False  # listing the open pull requests fails once the check is written
         self.withdraw_status = 201  # what writing the withdrawing check answers
         self.withdraw_failures = 0  # how many times it fails first
@@ -95,7 +104,9 @@ class Gh:
                 200, {"check_runs": [c for c in self.checks if c["head_sha"] == sha and name in (None, c["name"])]}, {}
             )
         if method == "POST" and path == "/repos/o/r/check-runs":
-            if self.check_status != 201:
+            if body["name"] != "E2E" and self.ci_write_status != 201:
+                return Response(self.ci_write_status, {"message": "no"}, {})
+            if body["name"] == "E2E" and self.check_status != 201:
                 return Response(self.check_status, {"message": "no"}, {})
             if body["conclusion"] == "failure" and (self.withdraw_failures or self.withdraw_status != 201):
                 self.withdraw_failures = max(0, self.withdraw_failures - 1)
@@ -554,3 +565,166 @@ def test_the_person_is_the_one_who_started_or_ran_the_workflow_again() -> None:
     steps = [s for job in workflow["jobs"].values() for s in job.get("steps", [])]
     given = [s["with"]["actor"] for s in steps if "actor" in s.get("with", {})]
     assert given == ["${{ github.triggering_actor }}"]
+
+
+# the CI check, written by the workflow's own token -----------------------------------------------------------------
+
+
+def go_ci(gh: Gh, number: int = 7, policy: Any = POLICY_CI, wait: float = 6.0) -> str:
+    return fast_track.write_ci(gh, "o/r", number, policy, "https://x/run", lambda _s: None, wait)  # type: ignore[arg-type]
+
+
+def ci_checks(gh: Gh) -> list[dict[str, Any]]:
+    return [c for c in gh.checks if c["name"] == "CI"]
+
+
+def fast_with_ci(gh: Gh) -> str:
+    return fast_track.apply(gh, "o/r", 7, "duty-person", REASON, POLICY_CI, "https://x/run", lambda _s: None)  # type: ignore[arg-type]
+
+
+def test_with_a_ci_check_the_fast_track_does_not_run_the_ci_workflow_again() -> None:
+    gh = Gh()
+    gh.ci_runs.append({"id": 31, "status": "completed", "conclusion": "failure"})
+    said = fast_with_ci(gh)
+    assert gh.rerun == [] and "the CI check is written next" in said and ci_checks(gh) == []
+
+
+def test_the_ci_check_is_written_as_passed_with_the_person_and_the_reason() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    said = go_ci(gh)
+    (check,) = ci_checks(gh)
+    assert said == "CI written as passed on commit aaaaaaa"
+    assert (check["head_sha"], check["status"], check["conclusion"]) == (HEAD, "completed", "success")
+    assert check["output"]["title"] == f"Fast track: skipped by duty-person: {REASON}"
+    assert "> **Fast track** by @duty-person" in check["output"]["summary"] and check["details_url"] == "https://x/run"
+
+
+def test_nothing_is_written_for_a_commit_that_has_no_fast_track() -> None:
+    gh = Gh()
+    with pytest.raises(ValueError, match="has no fast track for #7"):
+        go_ci(gh)
+    assert ci_checks(gh) == []
+
+
+def test_the_fast_track_of_another_pull_request_does_not_pass_this_one() -> None:
+    gh = Gh()
+    fast_with_ci(gh)  # for #7; #8 has the same head commit
+    with pytest.raises(ValueError, match="has no fast track for #8"):
+        go_ci(gh, number=8)
+    assert ci_checks(gh) == []
+
+
+def test_a_closed_pull_request_gets_no_ci_check() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.state = "closed"
+    with pytest.raises(ValueError, match="not open"):
+        go_ci(gh)
+    assert ci_checks(gh) == []
+
+
+def test_a_run_that_still_goes_is_stopped_and_waited_for_before_the_check_is_written() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.ci_runs.append({"id": 32, "status": "in_progress"})
+    go_ci(gh)
+    assert gh.cancelled == [32] and gh.rerun == []
+    assert len(ci_checks(gh)) == 1, "written once the run is over, so its own result cannot replace it"
+
+
+def test_a_run_that_does_not_end_leaves_nothing_written() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.ci_runs.append({"id": 32, "status": "in_progress"})
+    gh.ends_when_cancelled = False
+    with pytest.raises(ValueError, match="did not end in 6 s"):
+        go_ci(gh)
+    assert ci_checks(gh) == []
+
+
+def test_a_run_that_cannot_be_stopped_leaves_nothing_written() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.ci_runs.append({"id": 32, "status": "in_progress"})
+    gh.cancel_status = 403
+    with pytest.raises(ValueError, match="could not stop the run 32"):
+        go_ci(gh)
+    assert ci_checks(gh) == []
+
+
+def test_a_ci_run_that_already_passed_is_left_alone() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.ci_runs.append({"id": 31, "status": "completed", "conclusion": "success"})
+    assert go_ci(gh) == "CI had already passed on commit aaaaaaa"
+    assert ci_checks(gh) == [] and gh.cancelled == []
+
+
+def test_a_policy_without_a_ci_check_writes_nothing() -> None:
+    gh = Gh()
+    go(gh)
+    no_fast_track = parse_policy(
+        'version: 1\nrepo: o/r\njobs:\n  vmaas: {kind: e2e, check: "E2E / VMaaS", suite: vmaas}\n'
+    )
+    for policy in (POLICY, no_fast_track):
+        with pytest.raises(ValueError, match="no fast_track.ci_check"):
+            go_ci(gh, policy=policy)
+    assert ci_checks(gh) == []
+
+
+def test_a_failed_write_of_the_ci_check_is_an_error() -> None:
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.ci_write_status = 403
+    with pytest.raises(GitHubError):
+        go_ci(gh)
+
+
+def policy_with_ci_check(name: str) -> Any:
+    return parse_policy(
+        f"version: 1\nrepo: o/r\nfast_track: {{team: ci-duty, ci_check: {json.dumps(name)}}}\n"
+        'jobs:\n  vmaas: {kind: e2e, check: "E2E / VMaaS", suite: vmaas}\n'
+    )
+
+
+@pytest.mark.parametrize("name", ["CI", "Required CI", "ci/build-1.2"])
+def test_a_ci_check_name_is_accepted(name: str) -> None:
+    assert policy_with_ci_check(name).fast_track.ci_check == name
+
+
+@pytest.mark.parametrize("name", ["", "-CI", "CI\nx", "a" * 101, "CI;rm", " CI"])
+def test_a_ci_check_name_that_is_not_a_check_name_is_refused(name: str) -> None:
+    with pytest.raises(PolicyError):
+        policy_with_ci_check(name)
+
+
+def test_the_workflow_writes_the_ci_check_after_the_fast_track_with_its_own_token() -> None:
+    import yaml
+    from helpers import ROOT
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/fast-track.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["fast-track"]
+    assert job["permissions"] == {"contents": "read", "checks": "write", "actions": "write"}
+    uses = [s.get("uses", "") for s in job["steps"]]
+    first = next(i for i, u in enumerate(uses) if u.endswith("/actions/fast-track"))
+    second = next(i for i, u in enumerate(uses) if u.endswith("/actions/fast-track-ci"))
+    assert second == first + 1, "right after the fast track: a refusal there stops the job before this step"
+    step = job["steps"][second]
+    assert step["with"]["github-token"] == "${{ github.token }}", "a check of an app would not count for the ruleset"
+    assert "if" not in step
+
+
+def test_the_ci_check_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    gh = Gh()
+    monkeypatch.setattr(cli, "build_client", lambda **_: gh)
+    args = ["fast-track-ci", "--policy", "p.yml", "--repo", "o/r", "--number", "7", "--run-url", "https://x/run"]
+    monkeypatch.setattr(cli, "load_policy", lambda _p: POLICY)  # no fast_track.ci_check: nothing to do, and no error
+    assert cli.main(args) == 0 and "CI workflow runs again instead" in capsys.readouterr().out
+    assert ci_checks(gh) == []
+    monkeypatch.setattr(cli, "load_policy", lambda _p: POLICY_CI)
+    assert cli.main(args) == 3, "a commit without a fast track gets nothing"
+    assert "has no fast track for #7" in capsys.readouterr().err and ci_checks(gh) == []
+    fast_with_ci(gh)
+    assert cli.main(args) == 0 and "CI written as passed on commit aaaaaaa" in capsys.readouterr().out
+    assert len(ci_checks(gh)) == 1

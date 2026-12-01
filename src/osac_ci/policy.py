@@ -322,11 +322,29 @@ class FastTrack(_Strict):
         ),
     )
 
+    ci_check: str | None = Field(
+        default=None,
+        max_length=100,
+        description=(
+            "Name of the repository's required CI check, made by a job of GitHub Actions. When set, the fast track "
+            "writes that check itself, as passed, with the workflow's own token (fast-track-ci): the CI workflow does "
+            "not have to run for the commit, which is what makes the pull request ready for the merge queue at once. "
+            "Its runs for the commit are stopped, and are not run again. Absent: the CI workflow is run again"
+        ),
+    )
+
     @field_validator("team")
     @classmethod
     def _slug(cls, value: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
             raise ValueError("team must be a team slug (letters, digits, dot, dash, underscore)")
+        return value
+
+    @field_validator("ci_check")
+    @classmethod
+    def _check_name(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./-]*", value):
+            raise ValueError("ci_check must be the name of a check, such as CI")
         return value
 
     @field_validator("ci_workflow")
