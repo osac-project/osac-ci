@@ -56,9 +56,9 @@ def refusal(
     shared_with: Sequence[int] = (),
 ) -> str | None:
     """Why this fast track is refused (a sentence the person reads), or None when it may go ahead. Pure.
-    ``files_known`` is False when the list of changed files is not the whole list (GitHub lists at most 3000, and a
-    protected path may be among the ones left out). ``shared_with`` are the other open pull requests with the same head
-    commit: the ``E2E`` check belongs to the commit, so it would pass for them too."""
+    ``files_known`` is False when the list of changed files is not the whole list (a comparison holds 300 files at
+    most, and a protected path may be among the ones left out). ``shared_with`` are the other open pull requests with
+    the same head commit: the ``E2E`` check belongs to the commit, so it would pass for them too."""
     if state != "open":
         return "the pull request is not open"
     if len(reason) < REASON_MIN:
@@ -92,10 +92,14 @@ def _in_team(client: GitHubClient, org: str, team: str, login: str) -> bool:
 def _files(client: GitHubClient, repo: str, base: str, head: str) -> tuple[list[str], int]:
     """The paths that commit ``head`` changes against ``base`` (a renamed file counts under both names) and how many
     files were listed (one for each entry, however many names it has). The comparison names the commit, so the files
-    are those of the commit the fast track is for, whatever is pushed to the pull request meanwhile."""
+    are those of the commit the fast track is for, whatever is pushed to the pull request meanwhile. It is read once,
+    without paging: GitHub puts at most 300 files in it, and a pull request with more is refused because the count
+    does not reach its total."""
+    data = get(client, f"/repos/{repo}/compare/{check_sha(base)}...{check_sha(head)}")
+    raw_files = data.get("files")
     files: list[str] = []
     listed = 0
-    for raw in paginate(client, f"/repos/{repo}/compare/{check_sha(base)}...{check_sha(head)}", key="files"):
+    for raw in raw_files if isinstance(raw_files, list) else []:
         listed += 1
         files.append(str(raw["filename"]))
         if raw.get("previous_filename"):
@@ -182,6 +186,27 @@ def rerun_ci(
     return f"ran {workflow} again" if response.status == 201 else failed
 
 
+def _withdraw(client: GitHubClient, repo: str, sha: str, title: str, sleep: Callable[[float], None]) -> bool:
+    """Write a newer ``E2E`` check that fails and has no mark, so the pass of the fast track no longer is the newest.
+    Tried three times (a write is not repeated by the client); True when it was written."""
+    body = {
+        "name": CONTEXT,
+        "head_sha": sha,
+        "status": "completed",
+        "conclusion": "failure",
+        "output": {"title": title, "summary": "Push a new commit, and fast-track again if it is still needed."},
+    }
+    for attempt in range(3):
+        try:
+            if client.request("POST", f"/repos/{repo}/check-runs", body=body).status in (200, 201):
+                return True
+        except GitHubError:
+            pass
+        if attempt < 2:
+            sleep(2.0)
+    return False
+
+
 def apply(
     client: GitHubClient,
     repo: str,
@@ -221,7 +246,7 @@ def apply(
         team=rule.team,
         allow_author=rule.allow_author,
         protected=rule.protected_paths,
-        # the whole list: GitHub lists at most 3000 files, so compare with the total the pull request reports
+        # the whole list: a comparison holds 300 files at most, so compare with the total the pull request reports
         files_known=not is_open or (isinstance(total, int) and not isinstance(total, bool) and listed == total),
         shared_with=shared,
     )
@@ -245,22 +270,27 @@ def apply(
     if response.status not in (200, 201):
         raise GitHubError(response.status, f"writing the {CONTEXT} check failed")
     # A pull request that took the commit as its head while the check was written would pass on it too: look again now
-    # that the check is there, and withdraw it (a newer check without the mark) when there is one.
-    if is_open and (late := _same_head(client, repo, sha, number)):
-        also = ", ".join(f"#{n}" for n in sorted(late)[:3])
-        withdrawn = f"Fast track withdrawn: {also} has the same head commit"
-        client.request(
-            "POST",
-            f"/repos/{repo}/check-runs",
-            body={
-                "name": CONTEXT,
-                "head_sha": sha,
-                "status": "completed",
-                "conclusion": "failure",
-                "output": {"title": withdrawn, "summary": f"Push a new commit, or close {also}, and fast-track again."},
-            },
-        )
-        raise ValueError(f"fast track refused: {withdrawn}")
+    # that the check is there, and withdraw it (a newer check without the mark) when there is one. A lookup that fails
+    # is an answer that is not known: the check is withdrawn then, too.
+    if is_open:
+        late: list[int] | None
+        try:
+            late = _same_head(client, repo, sha, number)
+        except GitHubError:
+            late = None
+        if late is None or late:
+            also = ", ".join(f"#{n}" for n in sorted(late or [])[:3])
+            withdrawn = (
+                f"Fast track withdrawn: {also} has the same head commit"
+                if late
+                else "Fast track withdrawn: the other pull requests could not be read"
+            )
+            if not _withdraw(client, repo, sha, withdrawn, sleep):
+                raise ValueError(
+                    f"fast track NOT withdrawn: {withdrawn.lower()}, and the E2E check of commit {sha[:7]} "
+                    "still passes (the mark is active): push a new commit"
+                )
+            raise ValueError(f"fast track refused: {withdrawn}")
     # From here the fast track stands: what goes wrong is said to the person, it does not undo anything.
     notes: list[str] = []
     try:

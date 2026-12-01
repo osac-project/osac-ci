@@ -41,6 +41,9 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
+        self.list_after_write_fails = False  # listing the open pull requests fails once the check is written
+        self.withdraw_status = 201  # what writing the withdrawing check answers
+        self.withdraw_failures = 0  # how many times it fails first
         self.others_after_write: list[dict[str, Any]] = []  # open pull requests that appear when the check is written
         self.others: list[dict[str, Any]] = []  # other open pull requests, of any branch: {number, sha}
         self.compared: list[str] = []  # what was compared: "<base>...<head>"
@@ -69,10 +72,12 @@ class Gh:
             entries: list[dict[str, str]] = [{"filename": f} for f in self.files]
             for new, old in self.renames.items():
                 entries.append({"filename": new, "previous_filename": old})
-            page, size = int((params or {}).get("page", "1")), int((params or {}).get("per_page", "100"))
-            return Response(200, {"files": entries[(page - 1) * size : page * size]}, {})
+            assert not params, "one read, no paging"
+            return Response(200, {"files": entries[:300]}, {})  # GitHub puts 300 files at most in a comparison
         if method == "GET" and path == "/repos/o/r/pulls":
             assert (params or {}).get("state") == "open" and "head" not in (params or {}), "every open pull request"
+            if self.list_after_write_fails and any(c["name"] == "E2E" for c in self.checks):
+                return Response(502, {"message": "no"}, {})
             return Response(
                 200,
                 [{"number": 7, "head": {"sha": self.head}}]
@@ -92,6 +97,9 @@ class Gh:
         if method == "POST" and path == "/repos/o/r/check-runs":
             if self.check_status != 201:
                 return Response(self.check_status, {"message": "no"}, {})
+            if body["conclusion"] == "failure" and (self.withdraw_failures or self.withdraw_status != 201):
+                self.withdraw_failures = max(0, self.withdraw_failures - 1)
+                return Response(self.withdraw_status if self.withdraw_status != 201 else 502, {"message": "no"}, {})
             self.checks.append({**body, "id": len(self.checks) + 1, "app": {"slug": "osac-ci"}})
             self.others += self.others_after_write
             self.others_after_write = []
@@ -188,7 +196,41 @@ def test_a_pull_request_that_takes_the_commit_while_the_check_is_written_withdra
     assert gh.cancelled == [] and gh.rerun == [], "nothing was stopped or run again for a fast track that is withdrawn"
 
 
-def test_a_protected_path_on_a_later_page_of_the_comparison_is_found() -> None:
+def test_a_comparison_with_more_files_than_github_returns_is_refused() -> None:
+    gh = Gh(files=tuple(f"src/f{i}.go" for i in range(301)))  # the comparison holds 300 of them
+    with pytest.raises(ValueError, match="not complete"):
+        go(gh)
+    assert gh.checks == [] and gh.cancelled == []
+
+
+def test_a_failing_lookup_after_the_write_withdraws_the_fast_track() -> None:
+    gh = Gh()
+    gh.list_after_write_fails = True
+    with pytest.raises(ValueError, match="withdrawn: the other pull requests could not be read"):
+        go(gh)
+    assert e2e(gh)["conclusion"] == "failure" and e2e_check.fast_track_on(gh, "o/r", HEAD) is None  # type: ignore[arg-type]
+
+
+def test_a_withdrawal_that_is_not_written_says_that_the_mark_is_active() -> None:
+    gh = Gh()
+    gh.others_after_write = [{"number": 9, "sha": HEAD}]
+    gh.withdraw_status = 502
+    with pytest.raises(ValueError, match="NOT withdrawn.*still passes") as raised:
+        go(gh)
+    assert str(raised.value).startswith("fast track NOT withdrawn") and "refused" not in str(raised.value)
+    assert e2e_check.fast_track_on(gh, "o/r", HEAD) is not None, "the pass is still there"  # type: ignore[arg-type]
+
+
+def test_a_withdrawal_that_fails_once_is_tried_again() -> None:
+    gh = Gh()
+    gh.others_after_write = [{"number": 9, "sha": HEAD}]
+    gh.withdraw_failures = 2
+    with pytest.raises(ValueError, match="refused: Fast track withdrawn: #9"):
+        go(gh)
+    assert e2e(gh)["conclusion"] == "failure"
+
+
+def test_a_protected_path_in_the_comparison_is_found() -> None:
     gh = Gh(files=tuple(f"src/f{i}.go" for i in range(130)) + (".github/workflows/ci.yml",))
     with pytest.raises(ValueError, match="ci.yml"):
         go(gh)
