@@ -49,6 +49,7 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
+        self.ci_check_app = "github-actions"  # who a check that is not E2E is attributed to (the token used)
         self.ci_write_status = 201  # what writing a check that is not E2E answers
         self.list_after_write_fails = False  # listing the open pull requests fails once the check is written
         self.withdraw_status = 201  # what writing the withdrawing check answers
@@ -111,10 +112,12 @@ class Gh:
             if body["conclusion"] == "failure" and (self.withdraw_failures or self.withdraw_status != 201):
                 self.withdraw_failures = max(0, self.withdraw_failures - 1)
                 return Response(self.withdraw_status if self.withdraw_status != 201 else 502, {"message": "no"}, {})
-            self.checks.append({**body, "id": len(self.checks) + 1, "app": {"slug": "osac-ci"}})
+            slug = "osac-ci" if body["name"] == "E2E" else self.ci_check_app
+            made = {**body, "id": len(self.checks) + 1, "app": {"slug": slug}}
+            self.checks.append(made)
             self.others += self.others_after_write
             self.others_after_write = []
-            return Response(201, {}, {})
+            return Response(201, made, {})
         if method == "GET" and path == "/repos/o/r/actions/runs":
             status = (params or {}).get("status")
             if self.list_status != 200:
@@ -594,7 +597,7 @@ def test_the_ci_check_is_written_as_passed_with_the_person_and_the_reason() -> N
     fast_with_ci(gh)
     said = go_ci(gh)
     (check,) = ci_checks(gh)
-    assert said == "CI written as passed on commit aaaaaaa"
+    assert said == "CI written as passed on commit aaaaaaa (by github-actions)"
     assert (check["head_sha"], check["status"], check["conclusion"]) == (HEAD, "completed", "success")
     assert check["output"]["title"] == f"Fast track: skipped by duty-person: {REASON}"
     assert "> **Fast track** by @duty-person" in check["output"]["summary"] and check["details_url"] == "https://x/run"
@@ -673,6 +676,16 @@ def test_a_policy_without_a_ci_check_writes_nothing() -> None:
     assert ci_checks(gh) == []
 
 
+@pytest.mark.parametrize("app", ["osac-ci", "some-other-app", ""])
+def test_a_ci_check_that_is_not_made_by_github_actions_is_reported_as_one_that_does_not_count(app: str) -> None:
+    """The ruleset takes CI from GitHub Actions only: written with an app's or a person's token it would not count."""
+    gh = Gh()
+    fast_with_ci(gh)
+    gh.ci_check_app = app
+    with pytest.raises(ValueError, match="not by github-actions.*must use its own github.token"):
+        go_ci(gh)
+
+
 def test_a_failed_write_of_the_ci_check_is_an_error() -> None:
     gh = Gh()
     fast_with_ci(gh)
@@ -726,5 +739,7 @@ def test_the_ci_check_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Ca
     assert cli.main(args) == 3, "a commit without a fast track gets nothing"
     assert "has no fast track for #7" in capsys.readouterr().err and ci_checks(gh) == []
     fast_with_ci(gh)
-    assert cli.main(args) == 0 and "CI written as passed on commit aaaaaaa" in capsys.readouterr().out
+    assert (
+        cli.main(args) == 0 and "CI written as passed on commit aaaaaaa (by github-actions)" in capsys.readouterr().out
+    )
     assert len(ci_checks(gh)) == 1
