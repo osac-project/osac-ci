@@ -53,10 +53,12 @@ def refusal(
     allow_author: bool,
     protected: Sequence[str],
     files_known: bool = True,
+    shared_with: Sequence[int] = (),
 ) -> str | None:
     """Why this fast track is refused (a sentence the person reads), or None when it may go ahead. Pure.
     ``files_known`` is False when the list of changed files is not the whole list (GitHub lists at most 3000, and a
-    protected path may be among the ones left out)."""
+    protected path may be among the ones left out). ``shared_with`` are the other open pull requests with the same head
+    commit: the ``E2E`` check belongs to the commit, so it would pass for them too."""
     if state != "open":
         return "the pull request is not open"
     if len(reason) < REASON_MIN:
@@ -65,6 +67,9 @@ def refusal(
         return f"{actor} is not in the {team} team, which is the only one that may fast-track"
     if actor == author and not allow_author:
         return "a person cannot fast-track their own pull request"
+    if shared_with:
+        also = ", ".join(f"#{n}" for n in sorted(shared_with)[:3])
+        return f"the same commit is the head of {also} too, and a check belongs to the commit: close it or push first"
     if not files_known:
         return "the list of files it changes is not complete, so the protected paths cannot be checked"
     touched = sorted({f for f in files if any(matches(p, f) for p in protected)})
@@ -95,6 +100,21 @@ def _files(client: GitHubClient, repo: str, number: int) -> tuple[list[str], int
         if raw.get("previous_filename"):
             files.append(str(raw["previous_filename"]))
     return files, listed
+
+
+def _same_head(client: GitHubClient, repo: str, pull: Mapping[str, Any], sha: str, number: int) -> list[int]:
+    """The other open pull requests whose head is this commit (a branch opened against two base branches). Raises
+    ``ValueError`` when the branch of the head is not known: then it cannot be told."""
+    head = pull.get("head")
+    label = head.get("label") if isinstance(head, Mapping) else None
+    if not isinstance(label, str) or not label:
+        raise ValueError("fast track refused: the branch of the pull request is not known")
+    found: list[int] = []
+    for raw in paginate(client, f"/repos/{repo}/pulls", params={"state": "open", "head": label}):
+        other = raw.get("head")
+        if isinstance(other, Mapping) and other.get("sha") == sha and raw.get("number") != number:
+            found.append(int(raw["number"]))
+    return found
 
 
 def _runs(client: GitHubClient, path: str, params: Mapping[str, str]) -> list[Mapping[str, Any]]:
@@ -191,6 +211,14 @@ def apply(
     is_open = pull.get("state") == "open"
     files, listed = _files(client, repo, number) if is_open else ([], 0)
     total = pull.get("changed_files")
+    shared: list[int] = []
+    if is_open:
+        # The files are those of the head at the moment they were listed: it must still be the commit the mark is for.
+        again = get(client, f"/repos/{repo}/pulls/{number}")
+        newer = again.get("head")
+        if not isinstance(newer, Mapping) or newer.get("sha") != sha:
+            raise ValueError("fast track refused: the pull request changed while it was checked, run it again")
+        shared = _same_head(client, repo, pull, sha, number)
     stop = refusal(
         actor=actor,
         in_team=_in_team(client, repo.split("/", 1)[0], rule.team, actor),
@@ -203,10 +231,11 @@ def apply(
         protected=rule.protected_paths,
         # the whole list: GitHub lists at most 3000 files, so compare with the total the pull request reports
         files_known=not is_open or (isinstance(total, int) and not isinstance(total, bool) and listed == total),
+        shared_with=shared,
     )
     if stop is not None:
         raise ValueError(f"fast track refused: {stop}")
-    fast = FastTrack(sha, actor, why)
+    fast = FastTrack(sha, number, actor, why)
     # The E2E check first: if it cannot be written nothing has been stopped, and the CI workflow, run again, reads it.
     summary = (
         f"> **Fast track** by @{actor}: {why}\n\nEvery test of commit `{sha[:7]}` is skipped. A new commit has none."
@@ -250,7 +279,7 @@ def current(client: GitHubClient, repo: str, number: int) -> FastTrack | None:
     """The fast track of the pull request's current head commit, if it has one."""
     repo = check_repo(repo)
     sha = _pull_head(client, repo, number)
-    return fast_track_on(client, repo, sha) if sha else None
+    return fast_track_on(client, repo, sha, number) if sha else None
 
 
 def for_queue(client: GitHubClient, repo: str, head_ref: str) -> FastTrack | None:
