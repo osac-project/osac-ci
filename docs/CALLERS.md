@@ -413,7 +413,8 @@ What it does, in this order:
    end (a run that ends later would write its own `CI` check over this one; a run that does not end in 60 seconds, or cannot
    be stopped, writes nothing), and leaves the check alone when the newest run already passed. The caller gives the job
    `checks: write` and `actions: write` (a called job cannot have more than its caller gives it, so change the pin and the
-   permissions in one pull request). It is the same power as any workflow of the repository has with its token, behind the
+   permissions in one pull request). It reads the answer of GitHub to the write and fails, saying so, when the check is not
+   attributed to `github-actions` (a token of an app or a person would make a check the rule does not count). It is the same power as any workflow of the repository has with its token, behind the
    same team rule as the rest of the fast track.
 
    **Without it** the fast track stops the runs of the repository's CI workflow (`fast_track.ci_workflow`) for the commit and runs it again (not when its

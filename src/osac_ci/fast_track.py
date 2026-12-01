@@ -41,6 +41,7 @@ from osac_ci.policy import Policy
 
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 QUEUE_REF = re.compile(r"(?:refs/heads/)?gh-readonly-queue/[^/]+(?:/[^/]+)*/pr-(\d+)-[0-9a-f]{40}")
+ACTIONS_APP = "github-actions"  # the app of a check written with the workflow's own token
 CANCEL_WAIT = 60.0  # seconds to wait for a cancelled run of the CI workflow to end before it is run again
 
 
@@ -377,7 +378,17 @@ def write_ci(
     response = client.request("POST", f"/repos/{repo}/check-runs", body=body)
     if response.status not in (200, 201):
         raise GitHubError(response.status, f"writing the {rule.ci_check} check failed")
-    return f"{rule.ci_check} written as passed on commit {sha[:7]}"
+    # The ruleset takes the check from GitHub Actions only: say so, at once, when it is not what was written (a token of
+    # another app, or of a person, makes a check the required rule does not count).
+    made = response.data if isinstance(response.data, Mapping) else {}
+    app = made.get("app")
+    source = str(app.get("slug", "")) if isinstance(app, Mapping) else ""
+    if source != ACTIONS_APP or made.get("name") != rule.ci_check or made.get("conclusion") != "success":
+        raise ValueError(
+            f"the {rule.ci_check} check was written by {source or 'nobody known'}, not by {ACTIONS_APP}: "
+            "the required rule does not count it. The workflow must use its own github.token"
+        )
+    return f"{rule.ci_check} written as passed on commit {sha[:7]} (by {source})"
 
 
 def _pull_head(client: GitHubClient, repo: str, number: int) -> str:
