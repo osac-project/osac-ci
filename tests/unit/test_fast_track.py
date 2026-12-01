@@ -230,6 +230,30 @@ def test_a_withdrawal_that_fails_once_is_tried_again() -> None:
     assert e2e(gh)["conclusion"] == "failure"
 
 
+def test_a_ci_run_that_already_passed_is_not_run_again() -> None:
+    gh = Gh()
+    gh.ci_runs.append({"id": 31, "status": "completed", "conclusion": "success"})
+    said = go(gh)
+    assert gh.rerun == [] and gh.cancelled == []
+    assert "ci.yml had already passed, not run again" in said and e2e(gh)["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped", "timed_out", None])
+def test_a_ci_run_that_did_not_pass_is_run_again(conclusion: str | None) -> None:
+    gh = Gh()
+    gh.ci_runs.append({"id": 31, "status": "completed", "conclusion": conclusion})
+    assert "ran ci.yml again" in go(gh) and gh.rerun == [31]
+
+
+def test_the_newest_ci_run_decides_whether_it_passed() -> None:
+    gh = Gh()
+    gh.ci_runs += [
+        {"id": 31, "status": "completed", "conclusion": "success"},
+        {"id": 32, "status": "completed", "conclusion": "failure"},  # a later push to the same commit's branch
+    ]
+    assert "ran ci.yml again" in go(gh) and gh.rerun == [32]
+
+
 def test_a_protected_path_in_the_comparison_is_found() -> None:
     gh = Gh(files=tuple(f"src/f{i}.go" for i in range(130)) + (".github/workflows/ci.yml",))
     with pytest.raises(ValueError, match="ci.yml"):
