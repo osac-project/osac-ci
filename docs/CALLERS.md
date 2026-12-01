@@ -370,9 +370,9 @@ The caller is a workflow of the repository with a `workflow_dispatch` form that 
 `fast-track.yml`). The shared workflow runs only from the default branch, takes the person from `github.triggering_actor` (who started the run, or ran it again), and refuses,
 with the sentence the person reads in the log: a person who is not in the team, the author (unless allowed), a pull request
 that is not open, a reason of less than 5 characters, a pull request that changes a protected path, a pull request whose
-list of files is not complete (GitHub lists 3000 at most), a head commit that changed while the files were checked, and a
-head commit that is also the head of another open pull request (the same branch opened against another base): the `E2E`
-check belongs to the commit, so it would pass for that one too.
+list of files is not complete (the files are those the head commit changes against the base, compared by commit, and
+GitHub lists 3000 at most), and a head commit that is also the head of another open pull request (another base, or
+another branch at the same commit): the `E2E` check belongs to the commit, so it would pass for that one too.
 
 What it does, in this order:
 

@@ -16,6 +16,7 @@ from osac_ci.policy import PolicyError, parse_policy
 pytestmark = pytest.mark.unit
 HEAD = "a" * 40
 OTHER = "b" * 40
+BASE = "d" * 40
 REASON = "Production is down, the fix was reviewed in chat"
 POLICY = parse_policy("""
 version: 1
@@ -40,9 +41,8 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
-        self.others: list[dict[str, Any]] = []  # other open pull requests of the same branch: {number, sha}
-        self.moves_to: str | None = None  # the head after the files were listed (a push in between)
-        self.files_listed = False
+        self.others: list[dict[str, Any]] = []  # other open pull requests, of any branch: {number, sha}
+        self.compared: list[str] = []  # what was compared: "<base>...<head>"
         self.reported_files: int | None = None  # changed_files of the pull request; -1: not given
         self.renames: dict[str, str] = {}  # new name -> old name
         self.list_status = 200  # what listing the workflow runs answers
@@ -50,10 +50,10 @@ class Gh:
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if method == "GET" and path in ("/repos/o/r/pulls/7", "/repos/o/r/pulls/8"):  # #8: same head commit
-            sha = self.moves_to if self.files_listed and self.moves_to else self.head
             pull: dict[str, Any] = {
                 "state": self.state,
-                "head": {"sha": sha, "label": "dev:feature"},
+                "head": {"sha": self.head, "label": "dev:feature"},
+                "base": {"sha": BASE, "ref": "main"},
                 "user": {"login": self.author},
             }
             if self.reported_files is not None:
@@ -63,14 +63,15 @@ class Gh:
             if pull["changed_files"] is None:
                 del pull["changed_files"]
             return Response(200, pull, {})
-        if method == "GET" and path == "/repos/o/r/pulls/7/files":
-            self.files_listed = True
+        if method == "GET" and path.startswith("/repos/o/r/compare/"):
+            self.compared.append(path.removeprefix("/repos/o/r/compare/"))
             entries: list[dict[str, str]] = [{"filename": f} for f in self.files]
             for new, old in self.renames.items():
                 entries.append({"filename": new, "previous_filename": old})
-            return Response(200, entries, {})
+            page, size = int((params or {}).get("page", "1")), int((params or {}).get("per_page", "100"))
+            return Response(200, {"files": entries[(page - 1) * size : page * size]}, {})
         if method == "GET" and path == "/repos/o/r/pulls":
-            assert (params or {}).get("head") == "dev:feature", "the branch of the head, as owner:branch"
+            assert (params or {}).get("state") == "open" and "head" not in (params or {}), "every open pull request"
             return Response(
                 200,
                 [{"number": 7, "head": {"sha": self.head}}]
@@ -162,7 +163,7 @@ def test_the_refusals(changes: dict[str, Any], words: str) -> None:
     assert words in (refused(**changes) or "")
 
 
-def test_a_commit_that_is_the_head_of_two_open_pull_requests_is_refused() -> None:
+def test_a_commit_that_is_the_head_of_two_open_pull_requests_is_refused() -> None:  # on any branch or base
     """The E2E check belongs to the commit: it would pass for the other pull request (another base branch) too."""
     gh = Gh()
     gh.others = [{"number": 9, "sha": HEAD}, {"number": 10, "sha": OTHER}]  # #10 moved on: its head is another commit
@@ -173,14 +174,21 @@ def test_a_commit_that_is_the_head_of_two_open_pull_requests_is_refused() -> Non
     assert "Fast track: skipped" in go(gh)
 
 
-def test_a_push_while_the_files_are_checked_refuses_the_fast_track() -> None:
-    """The files are those of the head when they were listed: a protected path of a newer commit is not checked
-    against the mark of the older one."""
-    gh = Gh()
-    gh.moves_to = OTHER
-    with pytest.raises(ValueError, match="changed while it was checked"):
+def test_a_protected_path_on_a_later_page_of_the_comparison_is_found() -> None:
+    gh = Gh(files=tuple(f"src/f{i}.go" for i in range(130)) + (".github/workflows/ci.yml",))
+    with pytest.raises(ValueError, match="ci.yml"):
         go(gh)
-    assert gh.checks == [] and gh.cancelled == []
+    ok = Gh(files=tuple(f"src/f{i}.go" for i in range(131)))
+    assert "Fast track: skipped" in go(ok)
+
+
+def test_the_files_are_those_of_the_commit_the_fast_track_is_for() -> None:
+    """The files come from a comparison of the base with the head commit that was read, so a push to the pull request
+    meanwhile cannot make the protected paths of one commit count for the mark of another."""
+    gh = Gh()
+    go(gh)
+    assert gh.compared == [f"{BASE}...{HEAD}"]
+    assert e2e(gh)["head_sha"] == HEAD
 
 
 def test_the_mark_is_for_one_pull_request_and_not_for_another_with_the_same_head_commit() -> None:
