@@ -191,6 +191,23 @@ app needs the permission "Commit statuses: read and write" on the installation; 
 decision, the control comment and the sum of a run started by hand read the lines of either kind, so a commit that has
 both (for example one tried before the switch) is read by the newest line of each name.
 
+## Auto-merge: on by default, a switch for the caller
+
+For an approved pull request the decision's `Auto-merge` job turns on GitHub auto-merge with the app's token, so the pull
+request enters the merge queue as soon as its checks are green. A repository that wants people to do that (a freeze, a
+release, a trial) passes `auto-merge: false` to `decide`; the job is then skipped and nothing else changes: the approval
+still starts the `E2E`, and "Merge when ready", and "Enable auto-merge" by a person, work as before. A variable of the
+repository makes it a switch that needs no pull request:
+
+```yaml
+  decide:
+    uses: osac-project/osac-ci/.github/workflows/e2e-pr-decide.yml@<sha>  # <tag>
+    with:
+      auto-merge: ${{ vars.OSAC_AUTO_MERGE != 'false' }}
+```
+
+A pull request that already has auto-merge on keeps it; the job only turns it on and never off.
+
 ## Suites started by hand
 
 The decision workflow keeps a comment on the pull request of a member of the organization (written by the OSAC CI app)

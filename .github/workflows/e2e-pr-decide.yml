@@ -82,6 +82,12 @@ on:  # zizmor: ignore[dangerous-triggers] -- shared workflow, called from a work
           a spinner; the row links straight to the job). Give every workflow of the flow the same value.
         type: string
         default: checks
+      auto-merge:
+        description: >-
+          Turn auto-merge on for an approved pull request (the `Auto-merge` job). `false` leaves it to people: the
+          approval then does not queue the pull request, and "Merge when ready" is theirs. The default is on.
+        type: boolean
+        default: true
     secrets:
       OSAC_CI_APP_PRIVATE_KEY:
         description: Private key of the OSAC CI app (an organization secret)
@@ -578,11 +584,11 @@ jobs:
   # required checks are green GitHub puts it in the queue, and the queue merges it. It changes no rule. A new commit drops
   # the approval. "Disable auto-merge" on a pull request keeps it off: the job does nothing when auto-merge was turned off
   # after the latest approval of the head commit (so a pull request converted to a draft after its approval is not turned
-  # on again by this job; turn it on by hand).
+  # on again by this job; turn it on by hand). The caller can switch the job off (`auto-merge: false`).
   auto-merge:
     name: Auto-merge
     needs: decide
-    if: needs.decide.outputs.approved == 'true'
+    if: needs.decide.outputs.approved == 'true' && inputs.auto-merge
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

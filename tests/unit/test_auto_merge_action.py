@@ -219,7 +219,8 @@ def test_a_value_that_is_not_what_it_should_be_stops_the_step_before_any_call(
 def test_the_decision_workflow_uses_the_action_right_after_the_app_token() -> None:
     job = yaml.safe_load(DECIDE.read_text(encoding="utf-8"))["jobs"]["auto-merge"]
     token, enable = job["steps"][:2]
-    assert token["id"] == "app-token" and job["if"] == "needs.decide.outputs.approved == 'true'"
+    assert token["id"] == "app-token"
+    assert job["if"] == "needs.decide.outputs.approved == 'true' && inputs.auto-merge"
     assert enable["uses"] == "$/.github/actions/auto-merge" and "run" not in enable
     assert enable["with"] == {
         "github-token": "${{ steps.app-token.outputs.token }}",
@@ -257,3 +258,16 @@ def test_a_person_s_approval_turns_on_auto_merge(tmp_path: Path) -> None:
 
 def test_a_decision_without_the_list_of_reviews_is_read_as_before(tmp_path: Path) -> None:
     assert approved_step(tmp_path, decided())["yes"] == "true"
+
+
+def test_the_caller_can_switch_the_auto_merge_job_off_and_it_is_on_by_default() -> None:
+    """`auto-merge: false` skips the job: an approval then queues nothing and merging is left to people."""
+    workflow = yaml.safe_load(DECIDE.read_text(encoding="utf-8"))
+    declared = (workflow.get("on") or workflow[True])["workflow_call"]["inputs"]["auto-merge"]
+    assert declared["type"] == "boolean" and declared["default"] is True, (
+        "nothing changes for a caller that says nothing"
+    )
+    assert "inputs.auto-merge" in workflow["jobs"]["auto-merge"]["if"]
+    for name, job in workflow["jobs"].items():
+        if name != "auto-merge":
+            assert "inputs.auto-merge" not in str(job.get("if", "")), "only the Auto-merge job is switched"
