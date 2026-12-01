@@ -11,8 +11,11 @@ proof, and nothing else needs to remember it. A new commit of the pull request h
 follows from the mark:
 
 * the decision starts no suites (``Action.SKIP_FAST_TRACKED``) and no later write of the ``E2E`` check replaces it;
-* the repository's CI workflow (``fast_track.ci_workflow``) asks ``fast-track-check`` and passes without its tests, and
-  the fast track stops its runs for the commit and runs it again, so the ``CI`` check passes too;
+* the ``CI`` check passes too, in one of two ways. With ``fast_track.ci_check`` the fast track writes it itself, as
+  passed (``write_ci``, with the workflow's own token, so GitHub attributes it to GitHub Actions, the source the ruleset
+  requires): the runs of the CI workflow for the commit are stopped, and the pull request is ready for the merge queue
+  at once. Without it the repository's CI workflow (``fast_track.ci_workflow``) asks ``fast-track-check`` and passes
+  without its tests, and the fast track stops its runs for the commit and runs it again;
 * the merge queue plan asks the same of the pull request of the entry (``for_queue``) and plans no job, and the result
   writes the ``E2E`` check of the entry with the same words.
 
@@ -303,11 +306,78 @@ def apply(
         notes += [f"could not stop {', '.join(sorted(set(failed)))}"] if failed else []
     except GitHubError:
         notes.append("could not look for suites that still run")
-    again = rerun_ci(client, repo, sha, rule.ci_workflow, sleep)
-    if again:
-        notes.append(again)
+    if rule.ci_check is None:
+        again = rerun_ci(client, repo, sha, rule.ci_workflow, sleep)
+        if again:
+            notes.append(again)
+    else:
+        notes.append(f"the {rule.ci_check} check is written next")
     more = f", {'; '.join(notes)}" if notes else ""
     return f"{fast.title} (commit {sha[:7]}{more})"
+
+
+def write_ci(
+    client: GitHubClient,
+    repo: str,
+    number: int,
+    policy: Policy,
+    run_url: str = "",
+    sleep: Callable[[float], None] = time.sleep,
+    wait: float = CANCEL_WAIT,
+) -> str:
+    """Write the repository's required ``CI`` check for a fast-tracked pull request. ``client`` holds the workflow's own
+    token (``github.token``), so GitHub attributes the check to GitHub Actions, the source the ruleset requires; the
+    token of the OSAC CI app would not do. Nothing is believed from the caller: the pull request must be open and its
+    head commit must carry a fast track made for it (the app's ``E2E`` check), or nothing is written.
+
+    The runs of the CI workflow for the commit are stopped first and waited for, because a run that ends later writes
+    its own ``CI`` check, which would replace this one. A run that already passed is left alone (the check passes).
+    Raises ``ValueError`` with the sentence the person reads."""
+    repo = check_repo(repo)
+    rule = policy.fast_track
+    if rule is None or rule.ci_check is None:
+        raise ValueError("the policy has no fast_track.ci_check: nothing to write")
+    pull = get(client, f"/repos/{repo}/pulls/{number}")
+    head = pull.get("head")
+    sha = check_sha(str(head.get("sha", ""))) if isinstance(head, Mapping) else ""
+    if pull.get("state") != "open" or not sha:
+        raise ValueError("the pull request is not open")
+    fast = fast_track_on(client, repo, sha, number)
+    if fast is None:
+        raise ValueError(f"commit {sha[:7]} has no fast track for #{number}: nothing is written")
+    path = f"/repos/{repo}/actions/workflows/{urllib.parse.quote(rule.ci_workflow, safe='')}/runs"
+    runs = _runs(client, path, {"head_sha": sha, "event": "pull_request"})
+    newest = max(runs, key=lambda r: int(r["id"])) if runs else None
+    if newest is not None and newest.get("status") == "completed" and newest.get("conclusion") == "success":
+        return f"{rule.ci_check} had already passed on commit {sha[:7]}"
+    live = [r for r in runs if r.get("status") != "completed"]
+    for run in live:
+        if not _cancel(client, repo, int(run["id"])):
+            raise ValueError(f"could not stop the run {run['id']} of {rule.ci_workflow}: nothing is written")
+    waited = 0.0
+    while live and waited < wait:
+        live = [
+            r for r in live if get(client, f"/repos/{repo}/actions/runs/{int(r['id'])}").get("status") != "completed"
+        ]
+        if live:
+            sleep(2.0)
+            waited += 2.0
+    if live:
+        raise ValueError(f"a run of {rule.ci_workflow} did not end in {int(wait)} s: nothing is written")
+    summary = f"> **Fast track** by @{fast.login}: {fast.reason}\n\nThe tests of commit `{sha[:7]}` were skipped."
+    body = {
+        "name": rule.ci_check,
+        "head_sha": sha,
+        "status": "completed",
+        "conclusion": "success",
+        "output": {"title": fast.title[:140], "summary": summary},
+    }
+    if run_url:
+        body["details_url"] = run_url
+    response = client.request("POST", f"/repos/{repo}/check-runs", body=body)
+    if response.status not in (200, 201):
+        raise GitHubError(response.status, f"writing the {rule.ci_check} check failed")
+    return f"{rule.ci_check} written as passed on commit {sha[:7]}"
 
 
 def _pull_head(client: GitHubClient, repo: str, number: int) -> str:

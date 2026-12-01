@@ -1,0 +1,54 @@
+---
+name: Write the CI check of a fast-tracked pull request
+description: >-
+  After a fast track, write the repository's required CI check on the pull request's head commit as passed, so that the
+  pull request is ready for the merge queue without the CI workflow having to run. Needs the workflow's own token (the
+  check is then a check of GitHub Actions, the source the ruleset requires) and does nothing when the policy has no
+  `fast_track.ci_check`. Called from the fast-track workflow of osac-ci (fast-track.yml), pinned to a commit, like the
+  other actions.
+
+# The token is `github.token` of the calling job: checks write (to write the check) and actions write (to stop the runs of
+# the CI workflow that still go for the commit, which would otherwise write their own CI check after this one). It is the
+# job's own token on purpose: a check written with the token of an app belongs to that app, and the ruleset takes the CI
+# check from GitHub Actions only. The proof that the pull request was fast-tracked is the E2E check of the OSAC CI app,
+# read again here; nothing the caller says is believed. Every input reaches the shell through an environment variable.
+inputs:
+  github-token:
+    description: The github.token of the job (checks write, actions write)
+    required: true
+  repo:
+    description: Repository, owner/name
+    required: true
+  number:
+    description: The pull request number
+    required: true
+  policy-file:
+    description: The repository's policy, read from its default branch (a path of the workspace)
+    required: true
+  run-url:
+    description: Link of the run, the details link of the check
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      shell: bash
+      run: pipx install uv==0.11.21
+    - name: Write the CI check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ inputs.repo }}
+        NUMBER: ${{ inputs.number }}
+        POLICY: ${{ inputs.policy-file }}
+        RUN_URL: ${{ inputs.run-url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        root="$ACTION_PATH/../../.."
+        case "$NUMBER" in
+          "" | *[!0-9]*) echo "::error::The pull request number must be digits only."; exit 1 ;;
+        esac
+        uv run --locked --project "$root" osac-ci fast-track-ci --policy "$POLICY" --repo "$REPO" --number "$NUMBER" \
+          --run-url "$RUN_URL" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
