@@ -372,7 +372,11 @@ with the sentence the person reads in the log: a person who is not in the team, 
 that is not open, a reason of less than 5 characters, a pull request that changes a protected path, a pull request whose
 list of files is not complete (the files are those the head commit changes against the base, compared by commit, and
 GitHub lists 3000 at most), and a head commit that is also the head of another open pull request (another base, or
-another branch at the same commit): the `E2E` check belongs to the commit, so it would pass for that one too.
+another branch at the same commit): the `E2E` check belongs to the commit, so it would pass for that one too. The list
+is read again after the check is written, and a pull request that appeared meanwhile withdraws the fast track (a newer
+failing `E2E` check). A pull request that takes the commit *afterwards* sees the `E2E` check of the commit passed (a check
+has no pull request), but it is not fast-tracked: the mark names the other pull request, so its CI runs the tests and its
+merge queue entry is tested in full.
 
 What it does, in this order:
 
