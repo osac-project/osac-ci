@@ -369,12 +369,15 @@ fast_track:
 The caller is a workflow of the repository with a `workflow_dispatch` form that calls the shared one (see the header of
 `fast-track.yml`). The shared workflow runs only from the default branch, takes the person from `github.triggering_actor` (who started the run, or ran it again), and refuses,
 with the sentence the person reads in the log: a person who is not in the team, the author (unless allowed), a pull request
-that is not open, a reason of less than 5 characters, and a pull request that changes a protected path.
+that is not open, a reason of less than 5 characters, a pull request that changes a protected path, a pull request whose
+list of files is not complete (GitHub lists 3000 at most), a head commit that changed while the files were checked, and a
+head commit that is also the head of another open pull request (the same branch opened against another base): the `E2E`
+check belongs to the commit, so it would pass for that one too.
 
 What it does, in this order:
 
 1. It writes the `E2E` check of the commit (the app's check, so it needs `E2E` as check runs, `kind: checks`) as passed, with
-   `Fast track: skipped by <login>: <reason>` as its title and a mark in its text that names the commit. Only the app can write
+   `Fast track: skipped by <login>: <reason>` as its title and a mark in its text that names the commit and the pull request. Only the app can write
    that check, so it is its own proof; a new commit of the pull request has no mark, and so no fast track. Nothing written
    afterwards replaces it (the suites it stops would end as Cancelled), and the decision starts no suites for the commit.
 2. It cancels the E2E suites that run as runs of their own for that pull request and commit.

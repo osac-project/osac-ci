@@ -442,9 +442,10 @@ def existing_from(status: Mapping[str, Any]) -> Existing:
     return Existing(state, description, external)
 
 
-def fast_track_on(client: GitHubClient, repo: str, sha: str) -> FastTrack | None:
-    """The fast track that the newest ``E2E`` check run of the app on the commit carries, if any (see fast_mark.py).
-    Only a check run of the OSAC CI app can carry one, so nothing else can make a commit look fast-tracked."""
+def fast_track_on(client: GitHubClient, repo: str, sha: str, number: int | None = None) -> FastTrack | None:
+    """The fast track that the newest ``E2E`` check run of the app on the commit carries, if any (see fast_mark.py);
+    with ``number``, only one made for that pull request. Only a check run of the OSAC CI app can carry one, so nothing
+    else can make a commit look fast-tracked."""
     runs = paginate(
         client,
         f"/repos/{check_repo(repo)}/commits/{check_sha(sha)}/check-runs",
@@ -455,7 +456,7 @@ def fast_track_on(client: GitHubClient, repo: str, sha: str) -> FastTrack | None
     if not mine:
         return None
     output = max(mine, key=lambda r: int(r["id"])).get("output")
-    return decode(str(output.get("text") or ""), sha) if isinstance(output, Mapping) else None
+    return decode(str(output.get("text") or ""), sha, number) if isinstance(output, Mapping) else None
 
 
 def latest_check(client: GitHubClient, repo: str, sha: str, kind: str = "statuses") -> Existing | None:
@@ -520,7 +521,9 @@ def post_status(
 
 def write_status(client: GitHubClient, repo: str, sha: str, write: Write, run_url: str, kind: str = "statuses") -> None:
     if kind == "checks" and fast_track_on(client, repo, sha) is not None:
-        return  # a fast track passed the check: nothing is written over it (the suites it stopped would say Cancelled)
+        # A fast track (of any pull request: the check belongs to the commit) passed it: nothing is written over it, the
+        # suites it stopped would say Cancelled.
+        return
     post_status(client, repo, sha, CONTEXT, write.state, write.description, run_url if write.link else "", kind)
 
 

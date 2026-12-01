@@ -40,14 +40,22 @@ class Gh:
         self.cancel_status = 202
         self.rerun_status = 201
         self.check_status = 201  # what writing the E2E check answers
+        self.others: list[dict[str, Any]] = []  # other open pull requests of the same branch: {number, sha}
+        self.moves_to: str | None = None  # the head after the files were listed (a push in between)
+        self.files_listed = False
         self.reported_files: int | None = None  # changed_files of the pull request; -1: not given
         self.renames: dict[str, str] = {}  # new name -> old name
         self.list_status = 200  # what listing the workflow runs answers
         self.ends_when_cancelled = True
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
-        if method == "GET" and path == "/repos/o/r/pulls/7":
-            pull: dict[str, Any] = {"state": self.state, "head": {"sha": self.head}, "user": {"login": self.author}}
+        if method == "GET" and path in ("/repos/o/r/pulls/7", "/repos/o/r/pulls/8"):  # #8: same head commit
+            sha = self.moves_to if self.files_listed and self.moves_to else self.head
+            pull: dict[str, Any] = {
+                "state": self.state,
+                "head": {"sha": sha, "label": "dev:feature"},
+                "user": {"login": self.author},
+            }
             if self.reported_files is not None:
                 pull["changed_files"] = self.reported_files if self.reported_files >= 0 else None
             else:
@@ -56,10 +64,19 @@ class Gh:
                 del pull["changed_files"]
             return Response(200, pull, {})
         if method == "GET" and path == "/repos/o/r/pulls/7/files":
+            self.files_listed = True
             entries: list[dict[str, str]] = [{"filename": f} for f in self.files]
             for new, old in self.renames.items():
                 entries.append({"filename": new, "previous_filename": old})
             return Response(200, entries, {})
+        if method == "GET" and path == "/repos/o/r/pulls":
+            assert (params or {}).get("head") == "dev:feature", "the branch of the head, as owner:branch"
+            return Response(
+                200,
+                [{"number": 7, "head": {"sha": self.head}}]
+                + [{"number": o["number"], "head": {"sha": o["sha"]}} for o in self.others],
+                {},
+            )
         if method == "GET" and path.startswith("/orgs/o/teams/ci-duty/memberships/"):
             return (
                 Response(200, {"state": "active"}, {}) if path.rsplit("/", 1)[1] in self.team else Response(404, {}, {})
@@ -145,6 +162,52 @@ def test_the_refusals(changes: dict[str, Any], words: str) -> None:
     assert words in (refused(**changes) or "")
 
 
+def test_a_commit_that_is_the_head_of_two_open_pull_requests_is_refused() -> None:
+    """The E2E check belongs to the commit: it would pass for the other pull request (another base branch) too."""
+    gh = Gh()
+    gh.others = [{"number": 9, "sha": HEAD}, {"number": 10, "sha": OTHER}]  # #10 moved on: its head is another commit
+    with pytest.raises(ValueError, match="head of #9 too"):
+        go(gh)
+    assert gh.checks == [] and gh.cancelled == []
+    gh.others = [{"number": 10, "sha": OTHER}]
+    assert "Fast track: skipped" in go(gh)
+
+
+def test_a_push_while_the_files_are_checked_refuses_the_fast_track() -> None:
+    """The files are those of the head when they were listed: a protected path of a newer commit is not checked
+    against the mark of the older one."""
+    gh = Gh()
+    gh.moves_to = OTHER
+    with pytest.raises(ValueError, match="changed while it was checked"):
+        go(gh)
+    assert gh.checks == [] and gh.cancelled == []
+
+
+def test_the_mark_is_for_one_pull_request_and_not_for_another_with_the_same_head_commit() -> None:
+    gh = Gh()
+    go(gh)
+    assert e2e_check.fast_track_on(gh, "o/r", HEAD, 7) is not None  # type: ignore[arg-type]
+    assert e2e_check.fast_track_on(gh, "o/r", HEAD, 8) is None  # type: ignore[arg-type]
+    assert e2e_check.fast_track_on(gh, "o/r", HEAD) is not None  # type: ignore[arg-type]
+    assert fast_track.current(gh, "o/r", 7) is not None  # type: ignore[arg-type]
+    assert fast_track.current(gh, "o/r", 8) is None, "#8 has the same head commit and is not fast-tracked"  # type: ignore[arg-type]
+    assert queue(gh, f"gh-readonly-queue/release-0.4/pr-8-{'c' * 40}") is None
+    text = e2e(gh)["output"]["text"]
+    assert fast_mark.decode(text, HEAD, 8) is None and fast_mark.decode(text, HEAD, 7) is not None
+    # a mark without the pull request (or with a wrong one) is no mark
+    import base64
+    import json
+
+    def mark(**fields: Any) -> str:
+        body = {"sha": HEAD, "number": 7, "login": "duty-person", "reason": REASON, **fields}
+        raw = base64.urlsafe_b64encode(json.dumps(body).encode()).decode().rstrip("=")
+        return f"<!-- fast-track:{raw} -->"
+
+    assert fast_mark.decode(mark(), HEAD, 7) is not None
+    for bad in (None, 0, -1, True, "7", 7.5):
+        assert fast_mark.decode(mark(number=bad), HEAD) is None, bad
+
+
 def test_a_list_of_files_that_is_not_the_whole_list_is_refused() -> None:
     """GitHub lists at most 3000 files: a protected path may be among those left out."""
     assert "not complete" in (refused(files_known=False) or "")
@@ -187,7 +250,7 @@ def test_a_fast_track_passes_the_e2e_check_and_says_who_and_why() -> None:
     assert (check["status"], check["conclusion"]) == ("completed", "success")
     assert check["output"]["title"] == f"Fast track: skipped by duty-person: {REASON}"
     assert "> **Fast track** by @duty-person" in check["output"]["summary"]
-    assert fast_mark.decode(check["output"]["text"], HEAD) == fast_mark.FastTrack(HEAD, "duty-person", REASON)
+    assert fast_mark.decode(check["output"]["text"], HEAD) == fast_mark.FastTrack(HEAD, 7, "duty-person", REASON)
     assert e2e_check.fast_track_on(gh, "o/r", HEAD) is not None  # type: ignore[arg-type]
     assert e2e_check.fast_track_on(gh, "o/r", OTHER) is None  # type: ignore[arg-type]
 
@@ -352,7 +415,7 @@ def test_a_queue_entry_of_a_fast_tracked_pull_request_is_fast_tracked() -> None:
     gh = Gh()
     assert queue(gh) is None, "no check at all"
     go(gh)
-    assert queue(gh) == fast_mark.FastTrack(HEAD, "duty-person", REASON)
+    assert queue(gh) == fast_mark.FastTrack(HEAD, 7, "duty-person", REASON)
     assert queue(gh, f"refs/heads/gh-readonly-queue/main/pr-7-{'c' * 40}") is not None
     assert fast_track.outputs(queue(gh)) == {"fast": True, "login": "duty-person", "reason": REASON}
     assert fast_track.outputs(None)["fast"] is False
