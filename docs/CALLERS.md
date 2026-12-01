@@ -402,7 +402,8 @@ What it does, in this order:
    that check, so it is its own proof; a new commit of the pull request has no mark, and so no fast track. Nothing written
    afterwards replaces it (the suites it stops would end as Cancelled), and the decision starts no suites for the commit.
 2. It cancels the E2E suites that run as runs of their own for that pull request and commit.
-3. It stops the runs of the repository's CI workflow (`fast_track.ci_workflow`) for the commit and runs it again. The workflow
+3. It stops the runs of the repository's CI workflow (`fast_track.ci_workflow`) for the commit and runs it again (not when its
+   newest run already passed: there is nothing to skip then, and `CI` would only wait for the tests a second time). The workflow
    asks `fast-track-check` in its `plan` job and skips every test when the pull request is fast-tracked, so the `CI` check
    passes. Without that step in the workflow the `CI` check is not affected (see below). The `Jira reference` check is not a
    test and is not skipped.

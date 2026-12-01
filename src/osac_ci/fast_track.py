@@ -158,9 +158,11 @@ def rerun_ci(
     wait: float = CANCEL_WAIT,
 ) -> str:
     """Run the repository's CI workflow again for the commit, so that its plan sees the fast track and the ``CI`` check
-    passes. A run that is still going is cancelled first (a run can only be run again when it has ended). Returns what
-    to say about it ("" when the workflow has no run for the commit). Never raises ``GitHubError``: this runs after the
-    ``E2E`` check was written, and a failure here must not look like a fast track that failed."""
+    passes. A run that is still going is cancelled first (a run can only be run again when it has ended). A run that
+    already passed is left alone: there is nothing to skip, and running it again would only keep ``CI`` pending while
+    the tests run once more. Returns what to say about it ("" when the workflow has no run for the commit). Never
+    raises ``GitHubError``: this runs after the ``E2E`` check was written, and a failure here must not look like a fast
+    track that failed."""
     failed = f"could not run {workflow} again"
     try:
         path = f"/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow, safe='')}/runs"
@@ -169,6 +171,8 @@ def rerun_ci(
             return ""
         run = max(runs, key=lambda r: int(r["id"]))
         run_id = int(run["id"])
+        if run.get("status") == "completed" and run.get("conclusion") == "success":
+            return f"{workflow} had already passed, not run again"
         if run.get("status") != "completed":
             _cancel(client, repo, run_id)
             waited = 0.0
