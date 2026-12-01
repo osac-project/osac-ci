@@ -10,7 +10,7 @@ import pytest
 
 from osac_ci import cli, e2e_check, fast_mark, fast_track
 from osac_ci.e2e_check import Write
-from osac_ci.github.api import Response
+from osac_ci.github.api import GitHubError, Response
 from osac_ci.policy import PolicyError, parse_policy
 
 pytestmark = pytest.mark.unit
@@ -39,6 +39,8 @@ class Gh:
         self.rerun: list[int] = []
         self.cancel_status = 202
         self.rerun_status = 201
+        self.check_status = 201  # what writing the E2E check answers
+        self.list_status = 200  # what listing the workflow runs answers
         self.ends_when_cancelled = True
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
@@ -57,12 +59,18 @@ class Gh:
                 200, {"check_runs": [c for c in self.checks if c["head_sha"] == sha and name in (None, c["name"])]}, {}
             )
         if method == "POST" and path == "/repos/o/r/check-runs":
+            if self.check_status != 201:
+                return Response(self.check_status, {"message": "no"}, {})
             self.checks.append({**body, "id": len(self.checks) + 1, "app": {"slug": "osac-ci"}})
             return Response(201, {}, {})
         if method == "GET" and path == "/repos/o/r/actions/runs":
             status = (params or {}).get("status")
+            if self.list_status != 200:
+                return Response(self.list_status, {"message": "no"}, {})
             return Response(200, {"workflow_runs": [r for r in self.runs if r["status"] == status]}, {})
         if method == "GET" and path == "/repos/o/r/actions/workflows/ci.yml/runs":
+            if self.list_status != 200:
+                return Response(self.list_status, {"message": "no"}, {})
             return Response(200, {"workflow_runs": self.ci_runs}, {})
         if method == "GET" and path.startswith("/repos/o/r/actions/runs/"):
             rid = int(path.rsplit("/", 1)[1])
@@ -227,7 +235,25 @@ def test_the_suites_that_run_are_cancelled_and_the_check_says_so() -> None:
     ]
     said = go(gh)
     assert sorted(gh.cancelled) == [11, 12] and "stopped caas, vmaas" in said
-    assert "Stopped caas, vmaas." in e2e(gh)["output"]["summary"]
+
+
+def test_nothing_is_stopped_when_the_e2e_check_cannot_be_written() -> None:
+    gh = Gh()
+    gh.runs.append({"id": 11, "status": "in_progress", "display_title": f"E2E suite · vmaas · #7 · {HEAD}"})
+    gh.ci_runs.append({"id": 31, "status": "completed"})
+    gh.check_status = 403
+    with pytest.raises(GitHubError):
+        go(gh)
+    assert gh.cancelled == [] and gh.rerun == [], "a fast track that failed leaves the suites and the CI as they were"
+
+
+def test_a_failure_to_list_the_runs_after_the_check_was_written_is_said_and_does_not_fail_the_fast_track() -> None:
+    gh = Gh()
+    gh.ci_runs.append({"id": 31, "status": "completed"})
+    gh.list_status = 502
+    said = go(gh)
+    assert "could not look for suites that still run" in said and "could not run ci.yml again" in said
+    assert e2e(gh)["conclusion"] == "success" and gh.cancelled == [] and gh.rerun == []
 
 
 def test_the_ci_workflow_of_the_commit_is_run_again_after_the_check_is_written() -> None:
@@ -327,3 +353,15 @@ def test_the_commands(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFix
     assert '"login": "duty-person"' in capsys.readouterr().out
     assert cli.main(["fast-track-entry", "--repo", "o/r", "--sha", "c" * 40, "--detail", "duty-person: x y z w"]) == 0
     assert "Fast track: skipped by duty-person: x y z w" in capsys.readouterr().out
+
+
+def test_the_person_is_the_one_who_started_or_ran_the_workflow_again() -> None:
+    """A re-run keeps github.actor as the first person: a member who did not re-run it must not authorise the one who
+    did, so the team check reads the triggering actor."""
+    import yaml
+    from helpers import ROOT
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/fast-track.yml").read_text(encoding="utf-8"))
+    steps = [s for job in workflow["jobs"].values() for s in job.get("steps", [])]
+    given = [s["with"]["actor"] for s in steps if "actor" in s.get("with", {})]
+    assert given == ["${{ github.triggering_actor }}"]

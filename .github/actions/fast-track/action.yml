@@ -9,7 +9,8 @@ description: >-
 # The calling workflow holds the token (the OSAC CI app: pull requests read, members read, checks write, and actions write
 # to stop the suites that still run and to run the CI workflow again) and runs from the default branch. Nothing of the
 # pull request is checked out. Every input reaches the shell through an environment variable, never through the script
-# text; the person who runs the workflow is `github.actor`, which the caller passes as `actor`.
+# text; the person who runs the workflow is `github.triggering_actor` (the one who started it or ran it again, not the
+# first actor of a re-run), which the caller passes as `actor`.
 inputs:
   github-token:
     description: Token of the OSAC CI app
@@ -21,7 +22,7 @@ inputs:
     description: The pull request number
     required: true
   actor:
-    description: Who runs it (github.actor of the run)
+    description: Who runs it, the github.triggering_actor of the run (who started it, or who ran it again)
     required: true
   reason:
     description: Why, in a few words

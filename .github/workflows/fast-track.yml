@@ -21,7 +21,9 @@
 #         OSAC_CI_APP_PRIVATE_KEY: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
 #
 # It runs only from the default branch (a run from any other branch is refused first thing), reads the policy from there,
-# and the person is `github.actor`: the team check, the author rule and the protected files are in fast_track.py. The
+# and the person is `github.triggering_actor` (who started the run, or who ran it again: a re-run keeps `github.actor`
+# as the first person, who may be in the team when the one who re-ran it is not): the team check, the author rule and
+# the protected files are in fast_track.py. The
 # `E2E` check of the commit passes with the person and the reason in its title, the CI workflow of the repository
 # (`fast_track.ci_workflow`) is stopped and run again (its plan asks fast-track-check and skips its tests), and the merge
 # queue plan skips the entry's tests (e2e-queue-plan.yml). A fast track is for one commit: a new commit has none.
@@ -83,7 +85,7 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token }}
           repo: ${{ github.repository }}
           number: ${{ inputs.number }}
-          actor: ${{ github.actor }}
+          actor: ${{ github.triggering_actor }}
           reason: ${{ inputs.reason }}
           policy-file: ${{ github.workspace }}/${{ inputs.policy-file }}
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

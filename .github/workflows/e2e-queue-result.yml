@@ -116,8 +116,11 @@ jobs:
           private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
           permission-checks: write
           permission-actions: read
+      # Runs whatever the steps before it did (a failed verdict step must not leave the entry without its check), and the
+      # fallback below writes the check unless this step succeeded.
       - uses: $/.github/actions/fast-track-entry
-        if: inputs.plan-result == 'success' && inputs.fast-track != ''
+        id: fast-track
+        if: always() && inputs.plan-result == 'success' && inputs.fast-track != ''
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           repo: ${{ github.repository }}
@@ -125,7 +128,7 @@ jobs:
           detail: ${{ inputs.fast-track }}
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       - uses: $/.github/actions/e2e-finish
-        if: always() && !(inputs.plan-result == 'success' && inputs.fast-track != '')
+        if: always() && !(inputs.plan-result == 'success' && inputs.fast-track != '' && steps.fast-track.outcome == 'success')
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           kind: checks

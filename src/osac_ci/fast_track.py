@@ -129,29 +129,31 @@ def rerun_ci(
 ) -> str:
     """Run the repository's CI workflow again for the commit, so that its plan sees the fast track and the ``CI`` check
     passes. A run that is still going is cancelled first (a run can only be run again when it has ended). Returns what
-    to say about it ("" when the workflow has no run for the commit)."""
-    path = f"/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow, safe='')}/runs"
-    runs = _runs(client, path, {"head_sha": sha, "event": "pull_request"})
-    if not runs:
-        return ""
-    run = max(runs, key=lambda r: int(r["id"]))
-    run_id = int(run["id"])
-    if run.get("status") != "completed":
-        _cancel(client, repo, run_id)
-        waited = 0.0
-        while waited < wait:
-            current = get(client, f"/repos/{repo}/actions/runs/{run_id}")
-            if current.get("status") == "completed":
-                break
-            sleep(2.0)
-            waited += 2.0
-        else:
-            return f"could not run {workflow} again (the run did not end in {int(wait)} s)"
+    to say about it ("" when the workflow has no run for the commit). Never raises ``GitHubError``: this runs after the
+    ``E2E`` check was written, and a failure here must not look like a fast track that failed."""
+    failed = f"could not run {workflow} again"
     try:
+        path = f"/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow, safe='')}/runs"
+        runs = _runs(client, path, {"head_sha": sha, "event": "pull_request"})
+        if not runs:
+            return ""
+        run = max(runs, key=lambda r: int(r["id"]))
+        run_id = int(run["id"])
+        if run.get("status") != "completed":
+            _cancel(client, repo, run_id)
+            waited = 0.0
+            while waited < wait:
+                current = get(client, f"/repos/{repo}/actions/runs/{run_id}")
+                if current.get("status") == "completed":
+                    break
+                sleep(2.0)
+                waited += 2.0
+            else:
+                return f"{failed} (the run did not end in {int(wait)} s)"
         response = client.request("POST", f"/repos/{repo}/actions/runs/{run_id}/rerun")
     except GitHubError:
-        return f"could not run {workflow} again"
-    return f"ran {workflow} again" if response.status == 201 else f"could not run {workflow} again"
+        return failed
+    return f"ran {workflow} again" if response.status == 201 else failed
 
 
 def apply(
@@ -191,15 +193,10 @@ def apply(
     if stop is not None:
         raise ValueError(f"fast track refused: {stop}")
     fast = FastTrack(sha, actor, why)
-    stopped, failed = cancel_suites(client, repo, number, sha)
-    notes = [f"stopped {', '.join(sorted(set(stopped)))}"] if stopped else []
-    notes += [f"could not stop {', '.join(sorted(set(failed)))}"] if failed else []
-    # The E2E check first: the CI workflow, run again, reads it.
+    # The E2E check first: if it cannot be written nothing has been stopped, and the CI workflow, run again, reads it.
     summary = (
         f"> **Fast track** by @{actor}: {why}\n\nEvery test of commit `{sha[:7]}` is skipped. A new commit has none."
     )
-    if notes:
-        summary += f"\n\n{'; '.join(notes).capitalize()}."
     body = {
         "name": CONTEXT,
         "head_sha": sha,
@@ -212,6 +209,14 @@ def apply(
     response = client.request("POST", f"/repos/{repo}/check-runs", body=body)
     if response.status not in (200, 201):
         raise GitHubError(response.status, f"writing the {CONTEXT} check failed")
+    # From here the fast track stands: what goes wrong is said to the person, it does not undo anything.
+    notes: list[str] = []
+    try:
+        stopped, failed = cancel_suites(client, repo, number, sha)
+        notes += [f"stopped {', '.join(sorted(set(stopped)))}"] if stopped else []
+        notes += [f"could not stop {', '.join(sorted(set(failed)))}"] if failed else []
+    except GitHubError:
+        notes.append("could not look for suites that still run")
     again = rerun_ci(client, repo, sha, rule.ci_workflow, sleep)
     if again:
         notes.append(again)
