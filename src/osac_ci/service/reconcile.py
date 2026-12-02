@@ -26,7 +26,7 @@ from osac_ci import yamlio
 from osac_ci.e2e_start import Action, Decision, Inputs, decide, fetch_inputs, line_state, suites_of
 from osac_ci.github.api import GitHubClient, GitHubError, check_repo, get, paginate
 from osac_ci.planner import latest_checks
-from osac_ci.policy import Policy, load_policy
+from osac_ci.policy import JiraReference, Policy, load_policy
 from osac_ci.service.config import Repo
 from osac_ci.service.writer import Check, Existing, dispatch, own_checks, put_check
 
@@ -188,17 +188,39 @@ def e2e_state(decision: Decision, inputs: Inputs) -> tuple[str, str]:
     return state, why
 
 
-def gate(ci: CiState, e2e: str, draft: bool) -> tuple[str, str]:
-    """The one required check: failed as soon as anything failed, passed only when everything passed."""
+TITLE_MAX = 300
+
+
+def jira_state(pull: Mapping[str, Any], rule: JiraReference) -> tuple[str, str]:
+    """(state, what the line says) of the Jira reference: ``passed``, ``failed`` or ``pending`` (a label that Prow has
+    not set yet: it may still come)."""
+    if rule.mode == "label":
+        labels = pull.get("labels")
+        names = {str(x.get("name")) for x in labels if isinstance(x, Mapping)} if isinstance(labels, list) else set()
+        if rule.label in names:
+            return "passed", "Valid reference"
+        return "pending", f"waiting for the label {rule.label} (the title starts with OSAC-1234: or NO-ISSUE:)"
+    title = str(pull.get("title") or "")[:TITLE_MAX]
+    if re.match(rule.title_pattern, title):
+        return "passed", "Valid reference"
+    return "failed", "No Jira reference: start the title with OSAC-1234: or NO-ISSUE:"
+
+
+def gate(ci: CiState, e2e: str, draft: bool, jira: str | None = None) -> tuple[str, str]:
+    """The one required check: failed as soon as anything failed, passed only when everything passed. ``jira`` is the
+    state of the Jira reference line when the policy has one (None: the policy has none)."""
     if ci.state == "failed":
         return "failed", f"CI failed: {', '.join(ci.failed)}"
     if e2e == "failed":
         return "failed", "E2E failed"
+    if jira == "failed":
+        return "failed", "no Jira reference in the title"
     if draft:
         return "pending", "a draft"
-    if ci.state == "passed" and e2e == "passed":
-        return "passed", "CI and E2E passed"
-    waiting = [name for name, state in (("CI", ci.state), ("E2E", e2e)) if state != "passed"]
+    parts = [("CI", ci.state), ("E2E", e2e)] + ([("Jira reference", jira)] if jira is not None else [])
+    if all(state == "passed" for _, state in parts):
+        return "passed", f"{' and '.join(name for name, _ in parts)} passed"
+    waiting = [name for name, state in parts if state != "passed"]
     return "pending", f"waiting for {' and '.join(waiting)}"
 
 
@@ -417,9 +439,16 @@ def reconcile(
             marker = f"{STARTED}{int(now())}"
             e2e, e2e_why = "running", f"starting: {', '.join(start)}"
             line_checks = [Check(lines[s], "queued", "", "Waiting for a runner") for s in start if s in lines]
-    gate_state, gate_why = gate(ci, e2e, inputs.draft)
+    jira_checks: tuple[Check, ...] = ()
+    jira: str | None = None
+    if policy.jira_reference is not None:
+        # The title and the labels are not in the inputs of the E2E decision: one more read of the pull request.
+        pull = get(client, f"/repos/{repo}/pulls/{number}")
+        jira, jira_why = jira_state(pull if isinstance(pull, Mapping) else {}, policy.jira_reference)
+        jira_checks = (check_of(policy.jira_reference.check, jira, jira_why),)
+    gate_state, gate_why = gate(ci, e2e, inputs.draft, jira)
     checks = (check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker),
-              check_of(GATE, gate_state, gate_why), *line_checks)  # fmt: skip
+              check_of(GATE, gate_state, gate_why), *jira_checks, *line_checks)  # fmt: skip
     stale = stale_runs(client, repo, number, sha, settings.e2e_workflow)
     return Plan(repo, number, sha, True, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why, decision.action.value,
                 start, actions_of(checks, start), checks, stale)  # fmt: skip

@@ -735,6 +735,8 @@ class Api:
         self.calls.append(f"{method} {path}")
         if method == "GET" and path == "/repos/o/r":
             return Response(200, {"default_branch": "trunk"}, {})
+        if method == "GET" and path == "/repos/o/r/pulls/7":
+            return Response(200, getattr(self, "pull", {"title": "OSAC-1: x", "labels": []}), {})
         if method == "GET" and path == "/repos/o/r/commits/trunk":
             return Response(200, {"sha": MAIN}, {})
         if method == "GET" and path == f"/repos/o/r/commits/{MAIN}/check-runs":
@@ -1300,3 +1302,86 @@ def test_a_run_list_that_cannot_be_read_stops_nothing() -> None:
             return Response(502, {}, {})
 
     assert reconcile.stale_runs(NoList(), "o/r", 7, SHA, "e2e.yml") == ()  # type: ignore[arg-type]
+
+
+# the queue sweep and the Jira reference ----------------------------------------------------------------------------
+
+
+def test_the_queue_sweep_marks_only_the_entries_and_a_failure_is_logged(said: list[dict[str, Any]]) -> None:
+    gh = Gh([{"number": 4}])
+    gh.entries = [SHA, "c" * 40]
+    service = make(said, gh)
+    service.sweep_queue()
+    assert [service.dirty.take(0), service.dirty.take(0)] == [("entry", "o/r", SHA), ("entry", "o/r", "c" * 40)]
+    assert service.dirty.take(0.01) is None, "the open pull requests are the other sweep's"
+    broken = make(said, Gh(fail=True))
+    broken.sweep_queue()
+    assert said[-1]["kind"] == "error" and said[-1]["key"] == ["queue-sweep", "o/r"]
+
+
+def test_the_queue_is_swept_every_minute_by_default_and_not_faster_than_fifteen_seconds() -> None:
+    assert parse_config(CONFIG).queue_sweep_seconds == 60
+    assert parse_config(CONFIG + "queue_sweep_seconds: 15\n").queue_sweep_seconds == 15
+    with pytest.raises(ConfigError):
+        parse_config(CONFIG + "queue_sweep_seconds: 5\n")
+
+
+@pytest.mark.parametrize(
+    ("mode", "pull", "expected"),
+    [
+        ("title", {"title": "OSAC-1234: a change"}, "passed"),
+        ("title", {"title": "NO-ISSUE: a change"}, "passed"),
+        ("title", {"title": "a change"}, "failed"),
+        ("title", {"title": "[release-0.4] OSAC-1: x"}, "failed"),
+        ("title", {}, "failed"),
+        ("label", {"labels": [{"name": "jira/valid-reference"}], "title": "x"}, "passed"),
+        ("label", {"labels": [{"name": "other"}], "title": "OSAC-1: x"}, "pending"),  # Prow may still set it
+        ("label", {"labels": "not a list"}, "pending"),
+    ],
+)
+def test_the_jira_reference_follows_the_title_or_the_label(mode: str, pull: dict[str, Any], expected: str) -> None:
+    from osac_ci.policy import JiraReference
+
+    assert reconcile.jira_state(pull, JiraReference(mode=mode))[0] == expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("ci", "e2e", "jira", "expected"),
+    [
+        ("passed", "passed", None, ("passed", "CI and E2E passed")),
+        ("passed", "passed", "passed", ("passed", "CI and E2E and Jira reference passed")),
+        ("passed", "passed", "failed", ("failed", "no Jira reference in the title")),
+        ("passed", "passed", "pending", ("pending", "waiting for Jira reference")),
+        ("running", "passed", "passed", ("pending", "waiting for CI")),
+    ],
+)
+def test_the_jira_reference_is_part_of_the_gate_only_when_the_policy_has_one(
+    ci: str, e2e: str, jira: str | None, expected: tuple[str, str]
+) -> None:
+    assert reconcile.gate(reconcile.CiState(ci), e2e, False, jira) == expected
+
+
+def test_a_pull_request_without_a_jira_reference_gets_a_failed_line_and_a_failed_gate() -> None:
+    from osac_ci.policy import parse_policy
+
+    with_jira = parse_policy(
+        "version: 1\nrepo: o/r\njira_reference: {mode: title}\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n'
+    )
+    api = Api()
+    api.pull = {"title": "no key here", "labels": []}  # type: ignore[attr-defined]
+    plan = look(api, with_jira, action=Action.ALREADY_PASSED)
+    assert checks_of(plan)["Jira reference"][:2] == ("completed", "failure")
+    assert plan.gate == "failed" and "Jira" in plan.gate_why
+    api.pull = {"title": "OSAC-7: fine", "labels": []}  # type: ignore[attr-defined]
+    plan = look(api, with_jira, action=Action.ALREADY_PASSED)
+    assert checks_of(plan)["Jira reference"][:2] == ("completed", "success")
+    assert plan.gate == "passed" and plan.gate_why == "CI and E2E and Jira reference passed"
+    plan = look(api, policy_without_jira(), action=Action.ALREADY_PASSED)
+    assert "Jira reference" not in checks_of(plan)
+
+
+def policy_without_jira() -> Any:
+    from osac_ci.policy import parse_policy
+
+    return parse_policy('version: 1\nrepo: o/r\njobs:\n  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n')

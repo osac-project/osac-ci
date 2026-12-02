@@ -179,6 +179,16 @@ class Service:
     def failed(self, key: Key, exc: Exception) -> None:
         self._say("error", key=list(key), error=f"{type(exc).__name__}: {exc}")
 
+    def sweep_queue(self) -> None:
+        """Mark the entries of every repository's merge queue (one request each): new entries are not announced."""
+        for repo in self.config.repos:
+            try:
+                client = self._clients.client_for(repo)
+                for entry in queue_entries(client, repo, self.default_branch(repo)):
+                    self.dirty.mark(("entry", repo, entry.sha))
+            except GitHubError as exc:
+                self._say("error", key=["queue-sweep", repo], error=str(exc))
+
     def sweep(self) -> None:
         """Mark every open pull request of every repository, so that a missed delivery is caught up."""
         for repo in self.config.repos:
@@ -253,6 +263,12 @@ def serve(config_path: Path, token: str = "") -> int:
             service.sweep()
 
     threading.Thread(target=sweeping, name="sweep", daemon=True).start()
+
+    def sweeping_queue() -> None:
+        while not stop.wait(config.queue_sweep_seconds):
+            service.sweep_queue()
+
+    threading.Thread(target=sweeping_queue, name="queue-sweep", daemon=True).start()
     if config.relay_url:
         secret = read_secret(config.webhook_secret_file)
         threading.Thread(

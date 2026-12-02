@@ -60,6 +60,9 @@ class Config(_Strict):
     app: App
     repos: dict[str, Repo] = Field(min_length=1)
     sweep_seconds: int = Field(default=300, ge=30)  # every open pull request is looked at again this often
+    # The merge queue is read this often (one request per repository) and its entries are looked at: GitHub tells an app
+    # when an entry is destroyed but not when one is created, so a new entry is found by this.
+    queue_sweep_seconds: int = Field(default=60, ge=15)
     workers: int = Field(default=4, ge=1, le=32)
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub

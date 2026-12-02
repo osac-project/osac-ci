@@ -394,6 +394,31 @@ class PathFilters(_Strict):
     filters: dict[str, tuple[str, ...]] = Field(default_factory=dict)
 
 
+class JiraReference(_Strict):
+    """The Jira reference of a pull request as a line of the controller (it replaces a workflow that makes it a check).
+
+    ``label``: Prow's jira plugin checks that the title names an existing Jira issue (``OSAC-1234:``) or says
+    ``NO-ISSUE:``, and sets a label on the pull request; the line is green when the label is there and waits for it
+    until it is. ``title``: for a repository without Prow, the line is green when the title starts with a key or
+    ``NO-ISSUE:``, and red when it does not. The line is part of the gate."""
+
+    check: str = Field(default="Jira reference", min_length=1, max_length=100, description="Name of the line")
+    mode: Literal["label", "title"] = "label"
+    label: str = Field(default="jira/valid-reference", min_length=1, max_length=100)
+    title_pattern: str = Field(
+        default=r"(NO-ISSUE|[A-Z][A-Z0-9]*-[0-9]+): ", description="With mode title: what the title must start with"
+    )
+
+    @field_validator("title_pattern")
+    @classmethod
+    def _compiles(cls, value: str) -> str:
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"title_pattern is not a regular expression: {exc}") from exc
+        return value
+
+
 class Policy(_Strict):
     version: Literal[1]
     repo: str = Field(min_length=3)
@@ -409,6 +434,8 @@ class Policy(_Strict):
     jobs: dict[str, Job]
     # Who may skip every test of a pull request, and what a fast track may not touch (see FastTrack). Absent: nobody.
     fast_track: FastTrack | None = None
+    # The Jira reference as a line of the service (see JiraReference). Absent: no such line.
+    jira_reference: JiraReference | None = None
     # What the repository adds to the central rules of policy/flow.yml: only `checks.not_cheap_extra` (check names that
     # are not "cheap"). Anything else is refused when the policy loads.
     flow: dict[str, Any] | None = None
