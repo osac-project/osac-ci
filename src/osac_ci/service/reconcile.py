@@ -229,6 +229,46 @@ def covers(run: E2eRun, required: Sequence[str]) -> bool:
     return all(name in run.jobs and run.jobs[name][1] != "skipped" for name in required)
 
 
+def _run_from_checks(client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool]) -> E2eRun | None:
+    """A run the list of runs does not show yet (it can be minutes behind, also for a run just dispatched). A run of
+    ``workflow_dispatch`` is on the default branch, so its jobs are check runs of GitHub Actions on that branch's head
+    commit, which are there at once: each names its run, and the run is read by its id."""
+    repo = check_repo(repo)
+    branch = str(get(client, f"/repos/{repo}").get("default_branch") or "main")
+    head = get(client, f"/repos/{repo}/commits/{quote(branch, safe='')}")
+    sha = str(head.get("sha") or "") if isinstance(head, Mapping) else ""
+    if not sha:
+        return None
+    checks = paginate(
+        client,
+        f"/repos/{repo}/commits/{sha}/check-runs",
+        key="check_runs",
+        params={"app_id": ACTIONS_APP_ID, "filter": "latest"},
+    )
+    by_run: dict[int, list[Mapping[str, Any]]] = {}
+    for check in checks:
+        found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))
+        if found:
+            by_run.setdefault(int(found["id"]), []).append(check)
+    for run_id in sorted(by_run, reverse=True)[: RUNS_LOOKED_AT * 2]:
+        run = get(client, f"/repos/{repo}/actions/runs/{run_id}")
+        if not isinstance(run, Mapping) or not named(str(run.get("display_title") or "")):
+            continue
+        if run.get("event") != "workflow_dispatch" or not str(run.get("path") or "").endswith(f"/{workflow}"):
+            continue
+        jobs = {
+            str(c.get("name") or ""): (
+                str(c.get("status") or ""),
+                str(c.get("conclusion") or ""),
+                str(c.get("html_url") or ""),
+            )
+            for c in by_run[run_id]
+        }
+        return E2eRun(run_id, str(run.get("status") or ""), str(run.get("conclusion") or ""),
+                      str(run.get("html_url") or ""), jobs)  # fmt: skip
+    return None
+
+
 def find_run(
     client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool], required: Sequence[str] = ()
 ) -> E2eRun | None:
@@ -248,7 +288,7 @@ def find_run(
         if isinstance(r, Mapping) and named(str(r.get("display_title") or ""))
     ]
     if not runs:
-        return None
+        return _run_from_checks(client, repo, workflow, named)
     newest_first = sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]
     first: E2eRun | None = None
     for run in newest_first:

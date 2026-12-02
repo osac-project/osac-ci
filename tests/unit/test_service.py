@@ -715,6 +715,9 @@ def test_a_job_of_the_e2e_run_is_traced_to_its_pull_request_by_the_run_name(said
 # the writer: an allowlist, and check runs put in their state -------------------------------------------------------
 
 
+MAIN = "d" * 40  # the head commit of the default branch
+
+
 class Api:
     """A fake GitHub for reconcile and apply: one pull request, its CI run, the E2E runs, the app's check runs."""
 
@@ -725,9 +728,20 @@ class Api:
         self.own: list[dict[str, Any]] = []
         self.calls: list[str] = []
         self.dispatch_status = 204
+        self.main_checks: list[dict[str, Any]] = []  # jobs on the default branch's head commit (runs by dispatch)
+        self.run_by_id: dict[int, dict[str, Any]] = {}
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         self.calls.append(f"{method} {path}")
+        if method == "GET" and path == "/repos/o/r":
+            return Response(200, {"default_branch": "trunk"}, {})
+        if method == "GET" and path == "/repos/o/r/commits/trunk":
+            return Response(200, {"sha": MAIN}, {})
+        if method == "GET" and path == f"/repos/o/r/commits/{MAIN}/check-runs":
+            assert (params or {}).get("app_id") == "15368"
+            return Response(200, {"check_runs": self.main_checks}, {})
+        if method == "GET" and path.startswith("/repos/o/r/actions/runs/") and path.rsplit("/", 1)[1].isdigit():
+            return Response(200, self.run_by_id[int(path.rsplit("/", 1)[1])], {})
         if path == "/repos/o/r/actions/workflows/ci.yml/runs":
             return Response(200, {"workflow_runs": [{"id": 1, "event": "pull_request", "status": "completed"}]}, {})
         if path == "/repos/o/r/actions/runs/1/jobs":
@@ -1181,3 +1195,29 @@ def test_jobs_of_another_workflow_or_run_are_not_the_ci(tmp_path: Path) -> None:
     assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
     api.checks = [{"name": "x", "status": "completed", "conclusion": "success", "html_url": "https://example.com/x"}]
     assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
+
+
+def test_a_dispatched_run_the_list_does_not_show_yet_is_found_on_the_default_branch(policy: Any) -> None:
+    """Found live: the list of runs was minutes behind for a run just dispatched, and the service started another."""
+    api = Api()
+    title = f"Autopilot E2E · #7 · {SHA}"
+
+    def job_check(name: str, run_id: int, status: str = "completed", conclusion: str = "success") -> dict[str, Any]:
+        return {"name": name, "status": status, "conclusion": conclusion,
+                "html_url": f"https://github.com/o/r/actions/runs/{run_id}/job/{len(name)}"}  # fmt: skip
+
+    api.main_checks = [job_check("verify", 90), job_check("alpha", 90, "in_progress", ""), job_check("x", 91)]
+    api.run_by_id = {
+        90: {"id": 90, "event": "workflow_dispatch", "path": ".github/workflows/e2e.yml", "display_title": title,
+             "status": "in_progress", "html_url": "https://r/90"},
+        91: {"id": 91, "event": "workflow_dispatch", "path": ".github/workflows/e2e.yml",
+             "display_title": f"Autopilot E2E · #8 · {SHA}", "status": "completed"},
+    }  # fmt: skip
+    run = reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml")  # type: ignore[arg-type]
+    assert run is not None and run.id == 90 and run.status == "in_progress" and set(run.jobs) == {"verify", "alpha"}
+    plan = look(api, policy, action=Action.WAIT_APPROVAL)
+    assert plan.start == () and checks_of(plan)["E2E"][0] == "in_progress", "not started a second time"
+    api.run_by_id[90]["path"] = ".github/workflows/other.yml"  # another workflow's run of the same name is not ours
+    assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
+    api.run_by_id[90].update(path=".github/workflows/e2e.yml", event="push")
+    assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
