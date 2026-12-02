@@ -165,15 +165,29 @@ class E2eRun:
     jobs: Mapping[str, tuple[str, str, str]]  # name -> (status, conclusion, link of the job)
 
 
-def e2e_run(client: GitHubClient, repo: str, number: int, sha: str, workflow: str) -> E2eRun | None:
+def e2e_run(
+    client: GitHubClient, repo: str, number: int, sha: str, workflow: str, required: Sequence[str] = ()
+) -> E2eRun | None:
     """The newest run of the E2E workflow named for this pull request and commit. A run of ``workflow_dispatch`` is on
     the default branch, so it is found by its name, which the service chose when it started it."""
     title = E2E_TITLE.format(number=number, sha=sha)
-    return find_run(client, repo, workflow, lambda name: name == title)
+    return find_run(client, repo, workflow, lambda name: name == title, required)
 
 
-def find_run(client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool]) -> E2eRun | None:
-    """The newest run of ``workflow`` started by hand or by the service whose name ``named`` accepts, with its jobs."""
+RUNS_LOOKED_AT = 5  # how many runs of one name are read to find one that covers the required suites
+
+
+def covers(run: E2eRun, required: Sequence[str]) -> bool:
+    """The run has a job that ran (not skipped) for every required suite."""
+    return all(name in run.jobs and run.jobs[name][1] != "skipped" for name in required)
+
+
+def find_run(
+    client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool], required: Sequence[str] = ()
+) -> E2eRun | None:
+    """The run of ``workflow`` whose name ``named`` accepts, with its jobs: the newest one that covers the ``required``
+    suites, or the newest one when none does. A later dispatch with the same name and fewer suites (by hand, or a
+    mistake) must not replace the run that has them all."""
     path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
     answer = client.request("GET", path, params={"event": "workflow_dispatch", "per_page": "100"})
     if answer.status == 404:
@@ -188,24 +202,32 @@ def find_run(client: GitHubClient, repo: str, workflow: str, named: Callable[[st
     ]
     if not runs:
         return None
-    run = max(runs, key=lambda r: int(r["id"]))
-    listed = paginate(
-        client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
-    )
-    jobs = {
-        str(j.get("name") or ""): (
-            str(j.get("status") or ""),
-            str(j.get("conclusion") or ""),
-            str(j.get("html_url") or ""),
+    newest_first = sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]
+    first: E2eRun | None = None
+    for run in newest_first:
+        listed = paginate(
+            client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
         )
-        for j in listed
-    }
-    return E2eRun(int(run["id"]), str(run.get("status") or ""), str(run.get("conclusion") or ""),
-                  str(run.get("html_url") or ""), jobs)  # fmt: skip
+        jobs = {
+            str(j.get("name") or ""): (
+                str(j.get("status") or ""),
+                str(j.get("conclusion") or ""),
+                str(j.get("html_url") or ""),
+            )
+            for j in listed
+        }
+        found = E2eRun(int(run["id"]), str(run.get("status") or ""), str(run.get("conclusion") or ""),
+                       str(run.get("html_url") or ""), jobs)  # fmt: skip
+        if not required or covers(found, required):
+            return found
+        first = first or found
+    return first
 
 
-def run_state(run: E2eRun) -> tuple[str, str]:
-    """The E2E sum of a run: the verify job first (a run that refused the commit ran nothing), then the suites."""
+def run_state(run: E2eRun, required: Sequence[str] = ()) -> tuple[str, str]:
+    """The E2E sum of a run: the verify job first (a run that refused the commit ran nothing), then the suites. With
+    ``required`` (the suites the change needs, by its path filters) the run passes only when every one of them ran and
+    passed: a run started with fewer suites cannot make the gate green."""
     verify = run.jobs.get(VERIFY_JOB)
     if verify and verify[0] == "completed" and verify[1] != "success":
         return "failed", "the E2E run refused the commit (no approval of it, or it is not the head)"
@@ -216,10 +238,13 @@ def run_state(run: E2eRun) -> tuple[str, str]:
         return "failed", f"failed: {', '.join(failed)}"
     if running := sorted(n for n, (status, _, _) in suites.items() if status != "completed"):
         return "running", f"running: {', '.join(running)}"
+    missing = sorted(name for name in required if name not in suites)
     if run.status != "completed":
-        return "running", "starting"
+        return "running", "starting" if not missing else f"waiting for {', '.join(missing)}"
     if not suites:
         return "failed", f"the E2E run ended ({run.conclusion or 'unknown'}) without running a suite"
+    if missing:
+        return "failed", f"the E2E run did not run: {', '.join(missing)}"
     return "passed", f"passed: {', '.join(sorted(suites))}"
 
 
@@ -278,12 +303,13 @@ def reconcile(
     ci = ci_state(client, repo, sha, settings.ci_workflow, settings.ci_sum_job)
     own: Mapping[str, Existing] = own_checks(client, repo, sha, app_id) if app_id else {}
     lines = {s.name: s.check for s in suites_of(policy)}
-    run = e2e_run(client, repo, number, sha, settings.e2e_workflow)
+    required = tuple(name for name, _ in decision.selected_checks) or decision.suites
+    run = e2e_run(client, repo, number, sha, settings.e2e_workflow, required)
     start: tuple[str, ...] = ()
     marker = ""
     line_checks: list[Check] = []
     if run is not None:
-        e2e, e2e_why = run_state(run)
+        e2e, e2e_why = run_state(run, required)
         line_checks = [
             _line(lines[name], job) for name, job in sorted(run.jobs.items()) if name in lines and job[1] != "skipped"
         ]

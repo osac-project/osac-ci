@@ -140,7 +140,8 @@ def reconcile_entry(
         found = QUEUE_RUN.fullmatch(name)
         return found is not None and found["sha"] == sha
 
-    run = find_run(client, repo, settings.e2e_workflow, is_this_entry)
+    needed = suites_for_files(policy, entry_files(client, repo, entry.base_sha, sha)) if entry else ()
+    run = find_run(client, repo, settings.e2e_workflow, is_this_entry, needed)
     if entry is None:
         # Gone from the queue (merged, removed, rebuilt): stop what still runs for it, write nothing.
         live = (run.id,) if run and run.status != "completed" else ()
@@ -150,11 +151,10 @@ def reconcile_entry(
             repo, sha, 0, False, none, "none", "not in the queue", "pending", "not in the queue", (), (), live
         )
     ci = ci_state(client, repo, sha, settings.ci_workflow, settings.ci_sum_job)
-    needed = suites_for_files(policy, entry_files(client, repo, entry.base_sha, sha))
     start: tuple[str, ...] = ()
     marker = ""
     if run is not None:
-        e2e, e2e_why = run_state(run)
+        e2e, e2e_why = run_state(run, needed)
     elif not needed:
         e2e, e2e_why = "passed", "not affected by this change"
     else:

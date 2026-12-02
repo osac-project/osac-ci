@@ -1082,3 +1082,62 @@ def test_a_commit_that_is_no_pull_requests_head_is_looked_at_as_a_queue_entry(sa
     service = make(said, Gh([{"number": 4, "head": {"sha": "b" * 40}}]))
     service.handle(("sha", "o/r", SHA))  # the CI run of an entry: its commit is the entry's
     assert service.dirty.take(0) == ("entry", "o/r", SHA)
+
+
+# a run must cover the suites the change needs -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("jobs", "status", "required", "expected"),
+    [
+        ([job("verify"), job("gamma")], "completed", ("alpha", "gamma"), "failed"),  # alpha never ran
+        ([job("verify"), job("alpha", conclusion="skipped"), job("gamma")], "completed", ("alpha", "gamma"), "failed"),
+        ([job("verify"), job("alpha"), job("gamma")], "completed", ("alpha", "gamma"), "passed"),
+        ([job("verify"), job("gamma")], "in_progress", ("alpha", "gamma"), "running"),  # may still come
+        ([job("verify"), job("alpha"), job("beta")], "completed", ("alpha",), "passed"),  # extra suites are fine
+        ([job("verify"), job("gamma")], "completed", (), "passed"),  # nothing known to require: as before
+    ],
+)
+def test_a_run_passes_only_when_every_required_suite_ran_and_passed(
+    jobs: list[dict[str, Any]], status: str, required: tuple[str, ...], expected: str
+) -> None:
+    run = reconcile.E2eRun(1, status, "", "", {j["name"]: (j["status"], j["conclusion"] or "", "") for j in jobs})
+    state, why = reconcile.run_state(run, required)
+    assert state == expected
+    if expected == "failed":
+        assert "did not run" in why and "alpha" in why
+
+
+def test_a_later_partial_dispatch_does_not_replace_the_run_that_has_every_suite(policy: Any) -> None:
+    api = Api()
+    title = f"Autopilot E2E · #7 · {SHA}"
+    api.e2e_runs = [
+        {"id": 41, "display_title": title, "status": "completed", "conclusion": "success"},  # a partial one, by hand
+        {"id": 40, "display_title": title, "status": "completed", "conclusion": "success"},  # the service's full run
+    ]
+    api.e2e_jobs = {40: [job("verify"), job("alpha"), job("beta")], 41: [job("verify"), job("gamma")]}
+    plan = look(api, policy, action=Action.ALREADY_PASSED)
+    assert plan.e2e == "passed" and plan.checks[0].title == "passed: alpha, beta"
+    api.e2e_jobs[40] = [job("verify"), job("alpha")]  # no run covers alpha and beta: the newest says what is missing
+    plan = look(api, policy, action=Action.ALREADY_PASSED)
+    assert plan.e2e == "failed" and "did not run: alpha, beta" in plan.checks[0].title
+
+
+def test_a_queue_entry_with_a_run_that_skipped_a_needed_suite_does_not_pass(policy: Any) -> None:
+    api = QueueApi()
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "completed"}]
+    api.e2e_runs = [{"id": 80, "display_title": f"Autopilot E2E queue · #7 · {ENTRY}", "status": "completed"}]
+    api.e2e_jobs = {80: [job("verify"), job("alpha", conclusion="skipped"), job("beta")]}  # only beta ran
+    plan = look_entry(api, policy)
+    assert plan.e2e == "failed" and plan.gate == "failed" and "did not run: alpha" in plan.e2e_why
+
+
+def test_a_run_that_is_still_going_says_what_it_waits_for_and_a_skipped_job_does_not_cover(policy: Any) -> None:
+    going = reconcile.E2eRun(
+        1, "in_progress", "", "", {"verify": ("completed", "success", ""), "gamma": ("queued", "", "")}
+    )
+    assert reconcile.run_state(going, ("alpha", "gamma")) == ("running", "running: gamma")
+    waiting = reconcile.E2eRun(1, "in_progress", "", "", {"verify": ("completed", "success", "")})
+    assert reconcile.run_state(waiting, ("alpha",)) == ("running", "waiting for alpha")
+    skipped = reconcile.E2eRun(2, "completed", "", "", {"alpha": ("completed", "skipped", "")})
+    assert not reconcile.covers(skipped, ("alpha",)) and reconcile.covers(skipped, ())
