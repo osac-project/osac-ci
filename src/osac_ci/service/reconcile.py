@@ -105,7 +105,8 @@ def ci_state(client: GitHubClient, repo: str, sha: str, workflow: str, sum_job: 
             failed.append(name)
         elif job.get("conclusion") == "success":
             passed += 1
-    state = "running" if running else "failed" if failed else "passed"
+    # A failed job fails CI at once, while the others still run: a queue entry is let go without waiting for them.
+    state = "failed" if failed else "running" if running else "passed"
     if run.get("status") != "completed" and state == "passed":
         state = "running"  # the run has jobs still to come (a matrix or a later stage not created yet)
     return CiState(state, int(run["id"]), passed, tuple(sorted(failed)), tuple(sorted(running)))
@@ -168,6 +169,11 @@ def e2e_run(client: GitHubClient, repo: str, number: int, sha: str, workflow: st
     """The newest run of the E2E workflow named for this pull request and commit. A run of ``workflow_dispatch`` is on
     the default branch, so it is found by its name, which the service chose when it started it."""
     title = E2E_TITLE.format(number=number, sha=sha)
+    return find_run(client, repo, workflow, lambda name: name == title)
+
+
+def find_run(client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool]) -> E2eRun | None:
+    """The newest run of ``workflow`` started by hand or by the service whose name ``named`` accepts, with its jobs."""
     path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
     answer = client.request("GET", path, params={"event": "workflow_dispatch", "per_page": "100"})
     if answer.status == 404:
@@ -175,7 +181,11 @@ def e2e_run(client: GitHubClient, repo: str, number: int, sha: str, workflow: st
     if answer.status != 200 or not isinstance(answer.data, Mapping):
         raise GitHubError(answer.status, f"GET {path}")
     page = answer.data
-    runs = [r for r in page.get("workflow_runs") or [] if isinstance(r, Mapping) and r.get("display_title") == title]
+    runs = [
+        r
+        for r in page.get("workflow_runs") or []
+        if isinstance(r, Mapping) and named(str(r.get("display_title") or ""))
+    ]
     if not runs:
         return None
     run = max(runs, key=lambda r: int(r["id"]))
@@ -213,7 +223,7 @@ def run_state(run: E2eRun) -> tuple[str, str]:
     return "passed", f"passed: {', '.join(sorted(suites))}"
 
 
-def _check_of(name: str, state: str, why: str, url: str = "", external_id: str = "") -> Check:
+def check_of(name: str, state: str, why: str, url: str = "", external_id: str = "") -> Check:
     if state == "passed":
         return Check(name, "completed", "success", why, url=url, external_id=external_id)
     if state == "failed":
@@ -291,8 +301,8 @@ def reconcile(
             e2e, e2e_why = "running", f"starting: {', '.join(start)}"
             line_checks = [Check(lines[s], "queued", "", "Waiting for a runner") for s in start if s in lines]
     gate_state, gate_why = gate(ci, e2e, inputs.draft)
-    checks = (_check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker),
-              _check_of(GATE, gate_state, gate_why), *line_checks)  # fmt: skip
+    checks = (check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker),
+              check_of(GATE, gate_state, gate_why), *line_checks)  # fmt: skip
     return Plan(repo, number, sha, True, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why, decision.action.value,
                 start, actions_of(checks, start), checks)  # fmt: skip
 

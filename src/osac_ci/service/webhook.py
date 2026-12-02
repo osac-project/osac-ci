@@ -18,7 +18,8 @@ SIGNATURE_PREFIX = "sha256="
 # A run the service starts is named so that its pull request can be found again: a run of `workflow_dispatch` is on the
 # default branch, so GitHub links it to no pull request.
 RUN_TITLE = re.compile(r"Autopilot [A-Za-z0-9 ]+ · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")
-QUEUE_REF = re.compile(r"(?:refs/heads/)?gh-readonly-queue/[^/]+(?:/[^/]+)*/pr-(?P<number>\d+)-[0-9a-f]{40}")
+# The E2E run of a merge queue entry: named for the entry's commit (its pull request number is only for people).
+QUEUE_RUN = re.compile(r"Autopilot E2E queue · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -40,6 +41,7 @@ class Target:
     numbers: tuple[int, ...] = ()
     head_sha: str = ""
     run_id: int = 0  # a job's run: the E2E run the service started is on the default branch, found by its name
+    entry: bool = False  # head_sha is the commit of a merge queue entry, not of a pull request
 
 
 def _repo(payload: Mapping[str, Any]) -> str:
@@ -59,6 +61,9 @@ def _number(value: object) -> tuple[int, ...]:
 
 
 def _from_run(run: Mapping[str, Any], repo: str) -> Target:
+    queued = QUEUE_RUN.fullmatch(str(run.get("display_title") or ""))
+    if queued:
+        return Target(repo, (), queued["sha"], entry=True)
     numbers = _numbers(run.get("pull_requests"))
     title = RUN_TITLE.fullmatch(str(run.get("display_title") or ""))
     if not numbers and title:
@@ -113,8 +118,8 @@ def target_of(event: str, payload: Mapping[str, Any], app_login: str = "") -> Ta
         return Target(repo, numbers, sha if not numbers and SHA.fullmatch(sha) else "")
     if event == "merge_group":
         group = payload.get("merge_group")
-        found = QUEUE_REF.fullmatch(str(group.get("head_ref") or "")) if isinstance(group, Mapping) else None
-        return Target(repo, (int(found["number"]),)) if found else None
+        sha = str(group.get("head_sha") or "") if isinstance(group, Mapping) else ""
+        return Target(repo, (), sha, entry=True) if SHA.fullmatch(sha) else None
     return None
 
 

@@ -34,11 +34,19 @@ class RefusedWrite(GitHubError):
         super().__init__(0, f"the service may not {method} {path}")
 
 
+def _is_query(body: Any) -> bool:
+    """A GraphQL request that only reads: a ``query`` operation and no ``mutation`` anywhere in its text."""
+    text = body.get("query") if isinstance(body, Mapping) else None
+    return isinstance(text, str) and text.lstrip().startswith("query") and "mutation" not in text.lower()
+
+
 @dataclass(frozen=True)
 class Allowed:
     client: GitHubClient
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        if method == "POST" and path == "/graphql" and _is_query(body):
+            return self.client.request(method, path, params=params, body=body)  # a read: GraphQL reads are POSTs
         if method != "GET" and not any(method == m and pattern.fullmatch(path) for m, pattern in WRITES):
             raise RefusedWrite(method, path)
         return self.client.request(method, path, params=params, body=body)

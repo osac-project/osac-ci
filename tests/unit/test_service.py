@@ -76,8 +76,11 @@ def repo(**extra: Any) -> dict[str, Any]:
         ("check_suite", repo(check_suite={"pull_requests": [{"number": 3}], "head_sha": SHA}),
          webhook.Target("o/r", (3,))),
         ("check_run", repo(check_run={"pull_requests": [], "head_sha": SHA}), webhook.Target("o/r", (), SHA)),
-        ("merge_group", repo(merge_group={"head_ref": f"refs/heads/gh-readonly-queue/main/pr-12-{SHA}"}),
-         webhook.Target("o/r", (12,))),
+        ("merge_group", repo(merge_group={"head_sha": SHA, "head_ref": f"gh-readonly-queue/main/pr-12-{'b' * 40}"}),
+         webhook.Target("o/r", (), SHA, entry=True)),
+        ("workflow_run", repo(workflow_run={"pull_requests": [], "head_sha": "c" * 40,
+                                            "display_title": f"Autopilot E2E queue · #12 · {SHA}"}),
+         webhook.Target("o/r", (), SHA, entry=True)),
     ],
 )  # fmt: skip
 def test_a_delivery_names_the_pull_requests_it_is_about(event: str, payload: dict[str, Any], expected: Any) -> None:
@@ -92,7 +95,7 @@ def test_a_delivery_names_the_pull_requests_it_is_about(event: str, payload: dic
         ("pull_request", repo(pull_request={"number": 0})),
         ("pull_request", repo(pull_request={"number": True})),
         ("workflow_job", repo(workflow_job={"head_sha": "not-a-sha"})),
-        ("merge_group", repo(merge_group={"head_ref": "refs/heads/main"})),
+        ("merge_group", repo(merge_group={"head_sha": "not-a-sha"})),
         ("push", repo()),
         ("pull_request", {"pull_request": {"number": 7}}),  # no repository
     ],
@@ -191,6 +194,7 @@ class Gh:
         self.pulls = pulls or []
         self.fail = fail
         self.runs: dict[int, dict[str, Any]] = {}
+        self.entries: list[str] = []  # commits of the merge queue entries
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if self.fail:
@@ -199,6 +203,11 @@ class Gh:
             return Response(200, self.pulls, {})
         if method == "GET" and path == "/repos/o/r":
             return Response(200, {"default_branch": "trunk"}, {})
+        if method == "POST" and path == "/graphql":
+            assert body["variables"] == {"owner": "o", "name": "r", "branch": "trunk"}
+            nodes = [{"headCommit": {"oid": s}, "baseCommit": {"oid": "b" * 40}, "pullRequest": {"number": 3}}
+                     for s in self.entries]  # fmt: skip
+            return Response(200, {"data": {"repository": {"mergeQueue": {"entries": {"nodes": nodes}}}}}, {})
         if method == "GET" and path.startswith("/repos/o/r/actions/runs/"):
             return Response(200, self.runs[int(path.rsplit("/", 1)[1])], {})
         raise AssertionError(f"unexpected {method} {path}")
@@ -302,9 +311,12 @@ def test_a_look_at_a_pull_request_logs_its_plan(said: list[dict[str, Any]]) -> N
 
 
 def test_the_sweep_marks_every_open_pull_request_and_survives_a_failure(said: list[dict[str, Any]]) -> None:
-    service = make(said, Gh([{"number": 4}, {"number": 9}]))
+    gh = Gh([{"number": 4}, {"number": 9}])
+    gh.entries = [SHA]
+    service = make(said, gh)
     service.sweep()
-    assert {service.dirty.take(0), service.dirty.take(0)} == {("pr", "o/r", 4), ("pr", "o/r", 9)}
+    taken = {service.dirty.take(0), service.dirty.take(0), service.dirty.take(0)}
+    assert taken == {("pr", "o/r", 4), ("pr", "o/r", 9), ("entry", "o/r", SHA)}, "the queue entries too"
     broken = make(said, Gh(fail=True))
     broken.sweep()
     assert said[-2]["kind"] == "error" and said[-1] == {"kind": "swept", "pending": 0}
@@ -487,7 +499,7 @@ def test_the_ci_state_is_read_from_the_jobs_of_the_newest_run_of_the_commit() ->
     jobs[2].append(job("int", conclusion="timed_out"))
     jobs[2].append(job("ui", status="in_progress", conclusion=None))
     state = reconcile.ci_state(RunsApi(runs, jobs), "o/r", SHA, "ci.yml", "CI")  # type: ignore[arg-type]
-    assert (state.state, state.failed, state.running) == ("running", ("int",), ("ui",)), "running while a job goes"
+    assert (state.state, state.failed, state.running) == ("failed", ("int",), ("ui",)), "failed at once, not at the end"
     jobs[2].pop()
     assert reconcile.ci_state(RunsApi(runs, jobs), "o/r", SHA, "ci.yml").failed == ("CI", "int")  # type: ignore[arg-type]
     assert reconcile.ci_state(RunsApi([], {}), "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
@@ -906,3 +918,167 @@ def test_a_repository_without_the_e2e_workflow_has_no_run() -> None:
 
     with pytest.raises(GitHubError):
         reconcile.e2e_run(Broken(), "o/r", 7, SHA, "e2e.yml")  # type: ignore[arg-type]
+
+
+# the merge queue -----------------------------------------------------------------------------------------------------
+
+ENTRY = "e" * 40
+BASE = "b" * 40
+
+
+class QueueApi(Api):
+    """Api, plus the merge queue, the comparison of an entry and the runs of an entry."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entries: list[tuple[str, int]] = [(ENTRY, 7)]
+        self.files: list[str] = ["src/a.go"]
+        self.queue_ci: list[dict[str, Any]] = []  # runs of ci.yml for the entry (merge_group)
+        self.cancelled: list[int] = []
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        if method == "POST" and path == "/graphql":
+            self.calls.append("POST /graphql")
+            nodes = [{"headCommit": {"oid": s}, "baseCommit": {"oid": BASE}, "pullRequest": {"number": n}}
+                     for s, n in self.entries]  # fmt: skip
+            return Response(200, {"data": {"repository": {"mergeQueue": {"entries": {"nodes": nodes}}}}}, {})
+        if method == "GET" and path == f"/repos/o/r/compare/{BASE}...{ENTRY}":
+            return Response(200, {"files": [{"filename": f} for f in self.files]}, {})
+        if path == "/repos/o/r/actions/workflows/ci.yml/runs" and (params or {}).get("head_sha") == ENTRY:
+            wanted = (params or {}).get("event")
+            runs = [r for r in self.queue_ci if wanted is None or r.get("event", "merge_group") == wanted]
+            return Response(200, {"workflow_runs": runs}, {})
+        if method == "GET" and path.endswith("/jobs") and int(path.split("/")[-2]) in {r["id"] for r in self.queue_ci}:
+            return Response(200, {"jobs": self.ci_jobs}, {})
+        if method == "GET" and path == f"/repos/o/r/commits/{ENTRY}/check-runs":
+            return Response(200, {"check_runs": self.own}, {})
+        if method == "POST" and path.endswith("/cancel"):
+            self.cancelled.append(int(path.split("/")[-2]))
+            return Response(202, {}, {})
+        return super().request(method, path, params=params, body=body)
+
+
+def look_entry(api: QueueApi, policy: Any, now: float = 1000.0) -> Any:
+    from osac_ci.service import queue
+
+    return queue.reconcile_entry(api, "o/r", ENTRY, policy, Repo(), app_id="123", branch="trunk", now=lambda: now)  # type: ignore[arg-type]
+
+
+def test_a_queue_entry_starts_its_own_e2e_run_for_the_suites_its_change_needs(policy: Any) -> None:
+    from osac_ci.service import queue
+
+    api = QueueApi()
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "in_progress"}]
+    api.ci_jobs = []
+    plan = look_entry(api, policy)
+    assert plan.present and plan.number == 7 and plan.start == ("alpha", "beta")
+    assert {c.name: (c.status, c.title) for c in plan.checks} == {
+        "E2E": ("in_progress", "starting: alpha, beta"),
+        "CI Autopilot": ("in_progress", "waiting for CI and E2E"),
+    }
+    sent: list[tuple[str, Any]] = []
+
+    class Recorder(QueueApi):
+        def request(self, method: str, path: str, *, params: Any = None, body: Any = None) -> Response:
+            if path.endswith("/dispatches"):
+                sent.append((path, body))
+            return api.request(method, path, params=params, body=body)
+
+    done = queue.apply_entry(Recorder(), plan, Repo(), "123", "trunk")  # type: ignore[arg-type]
+    assert done[0] == "started the queue E2E run: alpha, beta"
+    assert sent == [("/repos/o/r/actions/workflows/e2e.yml/dispatches", {"ref": "trunk", "inputs": {
+        "number": "7", "sha": ENTRY, "suites": '["alpha", "beta"]', "queue": "true"}})]  # fmt: skip
+
+
+def test_an_entry_whose_change_needs_no_suite_passes_e2e_without_a_run(policy: Any) -> None:
+    from osac_ci.policy import parse_policy
+
+    docs_only = parse_policy(
+        "version: 1\nrepo: o/r\npath_filters:\n  filters:\n    code: ['**', '!docs/**']\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha, filters: [code]}\n'
+    )
+    api = QueueApi()
+    api.files = ["docs/a.md"]
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "completed"}]
+    plan = look_entry(api, docs_only)
+    assert plan.start == () and plan.e2e == "passed" and plan.gate == "passed"
+    api.files = []  # not known (a comparison too big): every suite runs
+    assert look_entry(api, docs_only).start == ("alpha",)
+
+
+def test_a_failed_entry_fails_its_gate_and_stops_its_runs(policy: Any) -> None:
+    from osac_ci.service import queue
+
+    api = QueueApi()
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "in_progress"}]
+    api.ci_jobs = [job("unit", conclusion="failure"), job("lint", "in_progress", None)]
+    api.e2e_runs = [{"id": 80, "display_title": f"Autopilot E2E queue · #7 · {ENTRY}", "status": "in_progress"}]
+    api.e2e_jobs = {80: [job("verify"), job("alpha", "in_progress", None)]}
+    plan = look_entry(api, policy)
+    assert plan.gate == "failed" and sorted(plan.cancel) == [70, 80] and plan.start == ()
+    queue.apply_entry(api, plan, Repo(), "123", "trunk")
+    assert sorted(api.cancelled) == [70, 80]
+
+
+def test_an_entry_that_left_the_queue_gets_nothing_written_and_its_runs_stopped(policy: Any) -> None:
+    from osac_ci.service import queue
+
+    api = QueueApi()
+    api.entries = [("f" * 40, 8)]  # another entry; ours is gone
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "queued"}, {"id": 71, "status": "completed"}]
+    api.e2e_runs = [{"id": 80, "display_title": f"Autopilot E2E queue · #7 · {ENTRY}", "status": "in_progress"}]
+    api.e2e_jobs = {80: [job("verify")]}
+    plan = look_entry(api, policy)
+    assert not plan.present and plan.checks == () and sorted(plan.cancel) == [70, 80]
+    done = queue.apply_entry(api, plan, Repo(), "123", "trunk")
+    assert sorted(api.cancelled) == [70, 80] and "POST /repos/o/r/check-runs" not in api.calls and len(done) == 2
+
+
+def test_the_e2e_run_of_an_entry_is_the_truth_once_it_exists(policy: Any) -> None:
+    api = QueueApi()
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "completed"}]
+    api.e2e_runs = [{"id": 80, "display_title": f"Autopilot E2E queue · #7 · {ENTRY}", "status": "completed"},
+                    {"id": 81, "display_title": f"Autopilot E2E · #7 · {ENTRY}", "status": "completed"}]  # fmt: skip
+    api.e2e_jobs = {80: [job("verify"), job("alpha"), job("beta")]}
+    plan = look_entry(api, policy)
+    assert (plan.e2e, plan.gate, plan.start, plan.cancel) == ("passed", "passed", (), ())
+
+
+def test_a_graphql_read_is_allowed_and_a_graphql_write_is_not() -> None:
+    from osac_ci.service.writer import Allowed, RefusedWrite
+
+    class Ok:
+        def request(self, m: str, p: str, **_: Any) -> Response:
+            return Response(200, {}, {})
+
+    writer = Allowed(Ok())
+    assert writer.request("POST", "/graphql", body={"query": "query { viewer { login } }"}).status == 200
+    for text in ("mutation { mergePullRequest(input: {}) { clientMutationId } }",
+                 "query { a } mutation { b }", "  MUTATION { x }", "{ viewer { login } }"):  # fmt: skip
+        with pytest.raises(RefusedWrite):
+            writer.request("POST", "/graphql", body={"query": text})
+    with pytest.raises(RefusedWrite):
+        writer.request("POST", "/graphql", body=None)
+
+
+def test_a_comparison_cut_at_its_limit_runs_every_suite_and_another_entrys_run_is_not_ours(policy: Any) -> None:
+    from osac_ci.policy import parse_policy
+
+    one_area = parse_policy(
+        "version: 1\nrepo: o/r\npath_filters:\n  filters:\n    code: ['src/**']\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha, filters: [code]}\n'
+    )
+    api = QueueApi()
+    api.files = [f"docs/{i}.md" for i in range(300)]  # GitHub's limit: the list may be cut, so it is not known
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "completed"}]
+    assert look_entry(api, one_area).start == ("alpha",)
+    api.files = ["src/a.go"]
+    api.e2e_runs = [{"id": 80, "display_title": f"Autopilot E2E queue · #8 · {'f' * 40}", "status": "completed"}]
+    api.e2e_jobs = {80: [job("verify"), job("alpha")]}
+    assert look_entry(api, one_area).start == ("alpha",), "the run of another entry says nothing about this one"
+
+
+def test_a_commit_that_is_no_pull_requests_head_is_looked_at_as_a_queue_entry(said: list[dict[str, Any]]) -> None:
+    service = make(said, Gh([{"number": 4, "head": {"sha": "b" * 40}}]))
+    service.handle(("sha", "o/r", SHA))  # the CI run of an entry: its commit is the entry's
+    assert service.dirty.take(0) == ("entry", "o/r", SHA)
