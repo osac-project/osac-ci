@@ -39,6 +39,7 @@ class Target:
     repo: str
     numbers: tuple[int, ...] = ()
     head_sha: str = ""
+    run_id: int = 0  # a job's run: the E2E run the service started is on the default branch, found by its name
 
 
 def _repo(payload: Mapping[str, Any]) -> str:
@@ -99,7 +100,9 @@ def target_of(event: str, payload: Mapping[str, Any], app_login: str = "") -> Ta
         if not isinstance(job, Mapping):
             return None
         sha = str(job.get("head_sha") or "")
-        return Target(repo, (), sha) if SHA.fullmatch(sha) else None
+        run_id = job.get("run_id")
+        run_id = run_id if isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > 0 else 0
+        return Target(repo, (), sha if SHA.fullmatch(sha) else "", run_id) if run_id or SHA.fullmatch(sha) else None
     if event in ("check_suite", "check_run"):
         item = payload.get(event)
         if not isinstance(item, Mapping):

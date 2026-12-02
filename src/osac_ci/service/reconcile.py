@@ -2,13 +2,16 @@
 
 This is the only place the service decides, and it decides from the state alone (never from the event that woke it), so
 calling it twice, late, or after a restart gives the same answer. The E2E decision is osac-ci's own (``e2e_start``); the
-CI state is read from the jobs of the one CI run of the head commit. In this first step the answer is a ``Plan``: what
-the service would write and start, which the server logs and nothing applies.
+CI state is read from the jobs of the one CI run of the head commit, and the E2E state from the jobs of the one E2E run
+the service started for that commit (once there is one, it is the truth, whatever the decision would say now). The
+answer is a ``Plan``: the check runs that should be on the commit and the E2E run to start, which ``apply`` writes (or
+the server only logs, in a dry run).
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import tempfile
 import threading
 import time
@@ -19,14 +22,21 @@ from typing import Any
 from urllib.parse import quote
 
 from osac_ci import yamlio
-from osac_ci.e2e_start import Action, Decision, Inputs, decide, fetch_inputs, line_state
+from osac_ci.e2e_start import Action, Decision, Inputs, decide, fetch_inputs, line_state, suites_of
 from osac_ci.github.api import GitHubClient, GitHubError, check_repo, get, paginate
 from osac_ci.planner import latest_checks
 from osac_ci.policy import Policy, load_policy
 from osac_ci.service.config import Repo
+from osac_ci.service.writer import Check, Existing, dispatch, own_checks, put_check
 
 FAILED = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"})
 POLICY_TTL = 60.0  # seconds a policy read from the default branch is kept before it is read again
+GATE = "CI Autopilot"  # the one check a repository can require
+E2E_SUM = "E2E"
+E2E_TITLE = "Autopilot E2E · #{number} · {sha}"  # the name of the E2E run, which webhook.RUN_TITLE reads back
+STARTED = "started:"  # external id of the E2E check once the service started the run: "started:<epoch seconds>"
+START_WINDOW = 600  # seconds a started run may take to show up before it counts as lost and is started again
+VERIFY_JOB = "verify"  # the job of the E2E run that checks the approval itself before any suite runs
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,7 @@ class Plan:
     decision: str  # the E2E decision's action
     start: tuple[str, ...]  # the suites the E2E run would start
     actions: tuple[str, ...]  # what the service would write or start, in words
+    checks: tuple[Check, ...] = ()  # the check runs that should be on the head commit
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -142,14 +153,86 @@ def gate(ci: CiState, e2e: str, draft: bool) -> tuple[str, str]:
     return "pending", f"waiting for {' and '.join(waiting)}"
 
 
-def actions_of(
-    ci: CiState, e2e: str, e2e_why: str, gate_state: str, gate_why: str, start: Sequence[str]
-) -> tuple[str, ...]:
-    said = [
-        f"write CI: {ci.state}" + (f" ({', '.join(ci.failed)})" if ci.failed else ""),
-        f"write E2E: {e2e} ({e2e_why})",
-        f"write CI Autopilot: {gate_state} ({gate_why})",
-    ]
+@dataclass(frozen=True)
+class E2eRun:
+    """The E2E run the service started for a commit, and the state of each of its jobs (by job name)."""
+
+    id: int
+    status: str
+    conclusion: str
+    url: str
+    jobs: Mapping[str, tuple[str, str, str]]  # name -> (status, conclusion, link of the job)
+
+
+def e2e_run(client: GitHubClient, repo: str, number: int, sha: str, workflow: str) -> E2eRun | None:
+    """The newest run of the E2E workflow named for this pull request and commit. A run of ``workflow_dispatch`` is on
+    the default branch, so it is found by its name, which the service chose when it started it."""
+    title = E2E_TITLE.format(number=number, sha=sha)
+    path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
+    page = get(client, path, {"event": "workflow_dispatch", "per_page": "100"})
+    runs = [r for r in page.get("workflow_runs") or [] if isinstance(r, Mapping) and r.get("display_title") == title]
+    if not runs:
+        return None
+    run = max(runs, key=lambda r: int(r["id"]))
+    listed = paginate(
+        client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
+    )
+    jobs = {
+        str(j.get("name") or ""): (
+            str(j.get("status") or ""),
+            str(j.get("conclusion") or ""),
+            str(j.get("html_url") or ""),
+        )
+        for j in listed
+    }
+    return E2eRun(int(run["id"]), str(run.get("status") or ""), str(run.get("conclusion") or ""),
+                  str(run.get("html_url") or ""), jobs)  # fmt: skip
+
+
+def run_state(run: E2eRun) -> tuple[str, str]:
+    """The E2E sum of a run: the verify job first (a run that refused the commit ran nothing), then the suites."""
+    verify = run.jobs.get(VERIFY_JOB)
+    if verify and verify[0] == "completed" and verify[1] != "success":
+        return "failed", "the E2E run refused the commit (no approval of it, or it is not the head)"
+    suites = {name: job for name, job in run.jobs.items() if name != VERIFY_JOB and job[1] != "skipped"}
+    if failed := sorted(
+        n for n, (status, conclusion, _) in suites.items() if status == "completed" and conclusion in FAILED
+    ):
+        return "failed", f"failed: {', '.join(failed)}"
+    if running := sorted(n for n, (status, _, _) in suites.items() if status != "completed"):
+        return "running", f"running: {', '.join(running)}"
+    if run.status != "completed":
+        return "running", "starting"
+    if not suites:
+        return "failed", f"the E2E run ended ({run.conclusion or 'unknown'}) without running a suite"
+    return "passed", f"passed: {', '.join(sorted(suites))}"
+
+
+def _check_of(name: str, state: str, why: str, url: str = "", external_id: str = "") -> Check:
+    if state == "passed":
+        return Check(name, "completed", "success", why, url=url, external_id=external_id)
+    if state == "failed":
+        return Check(name, "completed", "failure", why, url=url, external_id=external_id)
+    return Check(name, "in_progress", "", why, url=url, external_id=external_id)
+
+
+def _line(check: str, job: tuple[str, str, str]) -> Check:
+    status, conclusion, url = job
+    if status != "completed":
+        return Check(
+            check,
+            "in_progress" if status == "in_progress" else "queued",
+            "",
+            status.replace("_", " ").capitalize(),
+            url=url,
+        )
+    return Check(
+        check, "completed", "success" if conclusion == "success" else "failure", conclusion.capitalize(), url=url
+    )
+
+
+def actions_of(checks: Sequence[Check], start: Sequence[str]) -> tuple[str, ...]:
+    said = [f"{c.name}: {c.conclusion or c.status} ({c.title})" for c in checks]
     if start:
         said.append(f"start the E2E run: {', '.join(start)}")
     return tuple(said)
@@ -162,24 +245,69 @@ def reconcile(
     policy: Policy,
     settings: Repo,
     *,
+    app_id: str = "",
+    now: Callable[[], float] = time.time,
     fetch: Callable[..., Inputs] = fetch_inputs,
     decide_fn: Callable[[Inputs], Decision] = decide,
 ) -> Plan:
     repo = check_repo(repo)
     inputs = fetch(client, policy, repo, number, org_client=client)
     decision = decide_fn(inputs)
-    is_open = inputs.state == "open"
-    ci = (
-        ci_state(client, repo, inputs.head_sha, settings.ci_workflow, settings.ci_sum_job)
-        if is_open
-        else CiState("none")
-    )
-    e2e, e2e_why = e2e_state(decision, inputs)
-    gate_state, gate_why = gate(ci, e2e, inputs.draft) if is_open else ("pending", "the pull request is closed")
-    start = decision.suites if decision.starts else ()
-    actions = actions_of(ci, e2e, e2e_why, gate_state, gate_why, start) if is_open else ()
-    return Plan(repo, number, inputs.head_sha, is_open, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why,
-                decision.action.value, start, actions)  # fmt: skip
+    if inputs.state != "open":
+        closed = "the pull request is closed"
+        return Plan(
+            repo, number, inputs.head_sha, False, inputs.draft, CiState("none"), "none", closed, "pending", closed,
+            decision.action.value, (), (),
+        )  # fmt: skip
+    sha = inputs.head_sha
+    ci = ci_state(client, repo, sha, settings.ci_workflow, settings.ci_sum_job)
+    own: Mapping[str, Existing] = own_checks(client, repo, sha, app_id) if app_id else {}
+    lines = {s.name: s.check for s in suites_of(policy)}
+    run = e2e_run(client, repo, number, sha, settings.e2e_workflow)
+    start: tuple[str, ...] = ()
+    marker = ""
+    line_checks: list[Check] = []
+    if run is not None:
+        e2e, e2e_why = run_state(run)
+        line_checks = [
+            _line(lines[name], job) for name, job in sorted(run.jobs.items()) if name in lines and job[1] != "skipped"
+        ]
+    else:
+        e2e, e2e_why = e2e_state(decision, inputs)
+        started = own.get(E2E_SUM)
+        started_at = (
+            started.external_id.removeprefix(STARTED) if started and started.external_id.startswith(STARTED) else ""
+        )
+        if started_at.isdigit() and now() - int(started_at) < START_WINDOW:
+            e2e, e2e_why, marker = "running", "starting the E2E run", started.external_id if started else ""
+        elif decision.starts:
+            start = decision.suites
+            marker = f"{STARTED}{int(now())}"
+            e2e, e2e_why = "running", f"starting: {', '.join(start)}"
+            line_checks = [Check(lines[s], "queued", "", "Waiting for a runner") for s in start if s in lines]
+    gate_state, gate_why = gate(ci, e2e, inputs.draft)
+    checks = (_check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker),
+              _check_of(GATE, gate_state, gate_why), *line_checks)  # fmt: skip
+    return Plan(repo, number, sha, True, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why, decision.action.value,
+                start, actions_of(checks, start), checks)  # fmt: skip
+
+
+def apply(client: GitHubClient, plan: Plan, settings: Repo, app_id: str, branch: str) -> tuple[str, ...]:
+    """Write the plan: start the E2E run first (a check that says it started is written only once it did), then put
+    every check run in its state. Returns what was done, for the log."""
+    done: list[str] = []
+    if not plan.open:
+        return ()
+    if plan.start:
+        inputs = {"number": str(plan.number), "sha": plan.head_sha, "suites": json.dumps(list(plan.start))}
+        dispatch(client, plan.repo, settings.e2e_workflow, branch, inputs)
+        done.append(f"started the E2E run: {', '.join(plan.start)}")
+    own = own_checks(client, plan.repo, plan.head_sha, app_id)
+    for check in plan.checks:
+        how = put_check(client, plan.repo, plan.head_sha, check, own.get(check.name))
+        if how != "kept":
+            done.append(f"{how} {check.name}: {check.conclusion or check.status} ({check.title})")
+    return tuple(done)
 
 
 def _read_file(client: GitHubClient, repo: str, path: str, ref: str) -> str:

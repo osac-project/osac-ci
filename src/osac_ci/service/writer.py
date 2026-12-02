@@ -1,0 +1,130 @@
+"""What the service may write, and the writing itself.
+
+``Allowed`` wraps the app's client and refuses every request that is not a read or one of a short list of writes:
+create or update a check run, start a workflow, run a job again, cancel a run. Whatever a decision gets wrong, the
+service cannot merge, approve, comment, label, or change a file, because the request is refused here before it leaves
+the process.
+
+``Writer`` puts a check run in the wanted state with as few requests as possible: it reads the app's own check runs of
+the commit once, changes only those that differ, and creates the missing ones.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
+
+from osac_ci.github.api import GitHubClient, GitHubError, Response, check_repo, paginate
+
+_REPO = r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+WRITES = (
+    ("POST", re.compile(rf"{_REPO}/check-runs")),
+    ("PATCH", re.compile(rf"{_REPO}/check-runs/[0-9]+")),
+    ("POST", re.compile(rf"{_REPO}/actions/workflows/[A-Za-z0-9_.-]+\.ya?ml/dispatches")),
+    ("POST", re.compile(rf"{_REPO}/actions/jobs/[0-9]+/rerun")),
+    ("POST", re.compile(rf"{_REPO}/actions/runs/[0-9]+/cancel")),
+)
+
+
+class RefusedWrite(GitHubError):
+    def __init__(self, method: str, path: str) -> None:
+        super().__init__(0, f"the service may not {method} {path}")
+
+
+@dataclass(frozen=True)
+class Allowed:
+    client: GitHubClient
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        if method != "GET" and not any(method == m and pattern.fullmatch(path) for m, pattern in WRITES):
+            raise RefusedWrite(method, path)
+        return self.client.request(method, path, params=params, body=body)
+
+
+@dataclass(frozen=True)
+class Check:
+    """The wanted state of one check run of the app on a commit. ``status`` is queued, in_progress or completed; a
+    completed one has a ``conclusion`` (success or failure: never neutral, which a required check counts as passed)."""
+
+    name: str
+    status: str
+    conclusion: str = ""
+    title: str = ""
+    summary: str = ""
+    url: str = ""
+    external_id: str = ""
+
+    def body(self, sha: str = "") -> dict[str, Any]:
+        output = {"title": self.title[:140], "summary": self.summary or self.title}
+        out: dict[str, Any] = {"name": self.name, "status": self.status, "output": output}
+        if sha:
+            out["head_sha"] = sha
+        if self.status == "completed":
+            out["conclusion"] = self.conclusion
+        if self.url:
+            out["details_url"] = self.url
+        if self.external_id:
+            out["external_id"] = self.external_id
+        return out
+
+
+@dataclass(frozen=True)
+class Existing:
+    id: int
+    status: str
+    conclusion: str
+    title: str
+    url: str
+    external_id: str
+    started_at: str
+
+
+def own_checks(client: GitHubClient, repo: str, sha: str, app_id: str) -> dict[str, Existing]:
+    """The app's check runs on the commit, the newest of each name. One request for all of them."""
+    path = f"/repos/{check_repo(repo)}/commits/{sha}/check-runs"
+    found: dict[str, Existing] = {}
+    for raw in paginate(client, path, key="check_runs", params={"app_id": app_id, "filter": "latest"}):
+        name, run_id = raw.get("name"), raw.get("id")
+        if not isinstance(name, str) or not isinstance(run_id, int):
+            continue
+        if name in found and found[name].id > run_id:
+            continue
+        output = raw.get("output") if isinstance(raw.get("output"), Mapping) else {}
+        found[name] = Existing(run_id, str(raw.get("status") or ""), str(raw.get("conclusion") or ""),
+                               str(output.get("title") or ""), str(raw.get("details_url") or ""),
+                               str(raw.get("external_id") or ""), str(raw.get("started_at") or ""))  # fmt: skip
+    return found
+
+
+def differs(want: Check, have: Existing) -> bool:
+    if (want.status, want.title[:140]) != (have.status, have.title):
+        return True
+    if want.status == "completed" and want.conclusion != have.conclusion:
+        return True
+    return bool(want.url) and want.url != have.url
+
+
+def put_check(client: GitHubClient, repo: str, sha: str, want: Check, have: Existing | None) -> str:
+    """Create or change one check run. Returns what was done: created, updated or kept."""
+    repo = check_repo(repo)
+    if have is not None and not differs(want, have):
+        return "kept"
+    if have is None:
+        answer = client.request("POST", f"/repos/{repo}/check-runs", body=want.body(sha))
+        done = "created"
+    else:
+        answer = client.request("PATCH", f"/repos/{repo}/check-runs/{have.id}", body=want.body())
+        done = "updated"
+    if answer.status not in (200, 201):
+        raise GitHubError(answer.status, f"writing the check {want.name!r} failed")
+    return done
+
+
+def dispatch(client: GitHubClient, repo: str, workflow: str, branch: str, inputs: Mapping[str, str]) -> None:
+    path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/dispatches"
+    answer = client.request("POST", path, body={"ref": branch, "inputs": dict(inputs)})
+    if answer.status != 204:
+        raise GitHubError(answer.status, f"starting {workflow} failed")

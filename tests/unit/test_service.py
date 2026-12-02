@@ -183,12 +183,17 @@ class Gh:
     def __init__(self, pulls: list[dict[str, Any]] | None = None, fail: bool = False) -> None:
         self.pulls = pulls or []
         self.fail = fail
+        self.runs: dict[int, dict[str, Any]] = {}
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if self.fail:
             return Response(502, {}, {})
         if method == "GET" and path == "/repos/o/r/pulls":
             return Response(200, self.pulls, {})
+        if method == "GET" and path == "/repos/o/r":
+            return Response(200, {"default_branch": "trunk"}, {})
+        if method == "GET" and path.startswith("/repos/o/r/actions/runs/"):
+            return Response(200, self.runs[int(path.rsplit("/", 1)[1])], {})
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -206,30 +211,42 @@ def said() -> list[dict[str, Any]]:
 
 
 def make(
-    said: list[dict[str, Any]], gh: Gh | None = None, plans: list[tuple[str, int]] | None = None
+    said: list[dict[str, Any]],
+    gh: Gh | None = None,
+    plans: list[tuple[str, int]] | None = None,
+    config: str = CONFIG,
+    applied: list[tuple[Any, ...]] | None = None,
+    start: tuple[str, ...] = (),
 ) -> server.Service:
     class FakePlan:
         def __init__(self, repo_name: str, number: int) -> None:
-            self.repo_name, self.number = repo_name, number
+            self.repo_name, self.number, self.start = repo_name, number, start
 
         def as_dict(self) -> dict[str, Any]:
             return {"repo": self.repo_name, "pr": self.number}
 
-    def fake_reconcile(_client: Any, repo_name: str, number: int, _policy: Any, _settings: Any) -> FakePlan:
+    def fake_reconcile(_client: Any, repo_name: str, number: int, _policy: Any, _settings: Any, *, app_id: str) -> Any:
+        assert app_id == "123", "the service reads its own checks as its app"
         if plans is not None:
             plans.append((repo_name, number))
         return FakePlan(repo_name, number)
+
+    def fake_apply(writer: Any, plan: Any, _settings: Any, app_id: str, branch: str) -> tuple[str, ...]:
+        if applied is not None:
+            applied.append((type(writer).__name__, plan.number, app_id, branch))
+        return ("did",)
 
     class FakePolicies:
         def get(self, *_args: Any) -> None:
             return None
 
     return server.Service(
-        parse_config(CONFIG),
+        parse_config(config),
         SECRET,
         Clients(gh or Gh()),
         policies=FakePolicies(),  # type: ignore[arg-type]
         reconcile_fn=fake_reconcile,
+        apply_fn=fake_apply,
         say=lambda kind, **f: said.append({"kind": kind, **f}),
     )
 
@@ -515,30 +532,6 @@ def test_the_gate_passes_only_when_everything_passed(ci: str, e2e: str, draft: b
     assert reconcile.gate(state, e2e, draft)[0] == expected
 
 
-def test_a_look_says_what_it_would_write_and_start() -> None:
-    api = RunsApi([{"id": 2, "event": "pull_request", "status": "completed"}], {2: [job("lint")]})
-    found = inputs()
-
-    def fetch(_client: Any, _policy: Any, repo_name: str, number: int, *, org_client: Any) -> Inputs:
-        assert (repo_name, number, org_client) == ("o/r", 7, api)
-        return found
-
-    start = decision(Action.START, ("vmaas",), (("vmaas", "E2E / VMaaS"),))
-    plan = reconcile.reconcile(api, "o/r", 7, None, Repo(), fetch=fetch, decide_fn=lambda _i: start)  # type: ignore[arg-type]
-    assert (plan.ci.state, plan.e2e, plan.gate, plan.start) == ("passed", "pending", "pending", ("vmaas",))
-    assert plan.actions == (
-        "write CI: passed",
-        "write E2E: pending (would start: vmaas)",
-        "write CI Autopilot: pending (waiting for E2E)",
-        "start the E2E run: vmaas",
-    )
-    assert plan.as_dict()["sha"] == SHA[:12]
-    found = inputs(state="closed")
-    closed = reconcile.reconcile(api, "o/r", 7, None, Repo(), fetch=fetch,  # type: ignore[arg-type]
-                                 decide_fn=lambda _i: decision(Action.SKIP_CLOSED))  # fmt: skip
-    assert closed.actions == () and closed.ci.state == "none", "a closed pull request gets nothing"
-
-
 # the policy of the repository ----------------------------------------------------------------------------------------
 
 
@@ -649,3 +642,245 @@ def test_the_relay_must_be_a_smee_channel() -> None:
     for bad in ("http://smee.io/abc", "https://evil.example/abc", "https://smee.io/abc/../x"):
         with pytest.raises(ConfigError):
             parse_config(CONFIG + f"relay_url: {bad}\n")
+
+
+# acting (not a dry run) ----------------------------------------------------------------------------------------------
+
+ACTING = CONFIG + "dry_run: false\n"
+
+
+def test_a_look_that_acts_writes_through_the_allowlist_and_starts_on_the_default_branch(
+    said: list[dict[str, Any]],
+) -> None:
+    applied: list[tuple[Any, ...]] = []
+    make(said, config=ACTING, applied=applied, start=("alpha",)).handle(("pr", "o/r", 7))
+    make(said, config=ACTING, applied=applied).handle(("pr", "o/r", 8))
+    assert applied == [("Allowed", 7, "123", "trunk"), ("Allowed", 8, "123", "")], "the branch is read only to start"
+    assert said[-1]["kind"] == "applied" and said[-1]["done"] == ["did"]
+    dry: list[tuple[Any, ...]] = []
+    make(said, applied=dry, start=("alpha",)).handle(("pr", "o/r", 7))
+    assert dry == [] and said[-1]["kind"] == "plan", "a dry run writes nothing"
+
+
+def test_a_job_of_the_e2e_run_is_traced_to_its_pull_request_by_the_run_name(said: list[dict[str, Any]]) -> None:
+    gh = Gh([{"number": 4, "head": {"sha": SHA}}])
+    gh.runs = {
+        55: {"display_title": f"Autopilot E2E · #9 · {SHA}", "head_sha": "c" * 40},
+        56: {"display_title": "CI", "head_sha": SHA},
+        57: {"display_title": "x", "head_sha": "nope"},
+    }
+    service = make(said, gh)
+    assert webhook.target_of("workflow_job", repo(workflow_job={"head_sha": "c" * 40, "run_id": 55})) == webhook.Target(
+        "o/r", (), "c" * 40, 55
+    )
+    for run_id in (55, 56, 57):
+        service.mark(webhook.Target("o/r", (), "c" * 40, run_id))
+    keys = [service.dirty.take(0) for _ in range(3)]
+    assert keys == [("run", "o/r", 55), ("run", "o/r", 56), ("run", "o/r", 57)]
+    for key in keys:
+        assert key is not None
+        service.handle(key)
+        service.dirty.done(key)
+    assert service.dirty.take(0) == ("pr", "o/r", 9), "by its name"
+    assert service.dirty.take(0) == ("sha", "o/r", SHA), "another run: by its commit"
+    assert service.dirty.take(0.01) is None
+
+
+# the writer: an allowlist, and check runs put in their state -------------------------------------------------------
+
+
+class Api:
+    """A fake GitHub for reconcile and apply: one pull request, its CI run, the E2E runs, the app's check runs."""
+
+    def __init__(self) -> None:
+        self.ci_jobs: list[dict[str, Any]] = [job("lint"), job("unit")]
+        self.e2e_runs: list[dict[str, Any]] = []
+        self.e2e_jobs: dict[int, list[dict[str, Any]]] = {}
+        self.own: list[dict[str, Any]] = []
+        self.calls: list[str] = []
+        self.dispatch_status = 204
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        self.calls.append(f"{method} {path}")
+        if path == "/repos/o/r/actions/workflows/ci.yml/runs":
+            return Response(200, {"workflow_runs": [{"id": 1, "event": "pull_request", "status": "completed"}]}, {})
+        if path == "/repos/o/r/actions/runs/1/jobs":
+            return Response(200, {"jobs": self.ci_jobs}, {})
+        if path == "/repos/o/r/actions/workflows/e2e.yml/runs":
+            assert (params or {}).get("event") == "workflow_dispatch"
+            return Response(200, {"workflow_runs": self.e2e_runs}, {})
+        if method == "GET" and path.startswith("/repos/o/r/actions/runs/") and path.endswith("/jobs"):
+            return Response(200, {"jobs": self.e2e_jobs[int(path.split("/")[-2])]}, {})
+        if method == "GET" and path == f"/repos/o/r/commits/{SHA}/check-runs":
+            assert (params or {}).get("app_id") == "123"
+            return Response(200, {"check_runs": self.own}, {})
+        if method == "POST" and path == "/repos/o/r/check-runs":
+            self.own.append({**body, "id": 100 + len(self.own), "output": body["output"]})
+            return Response(201, {}, {})
+        if method == "PATCH" and path.startswith("/repos/o/r/check-runs/"):
+            found = next(c for c in self.own if c["id"] == int(path.rsplit("/", 1)[1]))
+            found.update(body)
+            return Response(200, {}, {})
+        if method == "POST" and path == "/repos/o/r/actions/workflows/e2e.yml/dispatches":
+            return Response(self.dispatch_status, {}, {})
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+@pytest.fixture
+def policy() -> Any:
+    from osac_ci.policy import parse_policy
+
+    return parse_policy(
+        "version: 1\nrepo: o/r\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n'
+        '  beta: {kind: e2e, check: "E2E / Beta", suite: beta}\n'
+    )
+
+
+def look(api: Api, policy: Any, action: Action = Action.START, now: float = 1000.0, state: str = "open") -> Any:
+    def fetch(_client: Any, _policy: Any, _repo: str, _number: int, *, org_client: Any) -> Inputs:
+        return inputs(state=state)
+
+    found = decision(action, ("alpha", "beta"), (("alpha", "E2E / Alpha"), ("beta", "E2E / Beta")))
+    return reconcile.reconcile(api, "o/r", 7, policy, Repo(), app_id="123", now=lambda: now, fetch=fetch,  # type: ignore[arg-type]
+                               decide_fn=lambda _i: found)  # fmt: skip
+
+
+def checks_of(plan: Any) -> dict[str, tuple[str, str, str]]:
+    return {c.name: (c.status, c.conclusion, c.title) for c in plan.checks}
+
+
+def test_an_approved_commit_starts_one_e2e_run_and_says_so_at_once(policy: Any) -> None:
+    api = Api()
+    plan = look(api, policy)
+    assert plan.start == ("alpha", "beta")
+    assert checks_of(plan) == {
+        "E2E": ("in_progress", "", "starting: alpha, beta"),
+        "CI Autopilot": ("in_progress", "", "waiting for E2E"),
+        "E2E / Alpha": ("queued", "", "Waiting for a runner"),
+        "E2E / Beta": ("queued", "", "Waiting for a runner"),
+    }
+    assert plan.checks[0].external_id == "started:1000"
+    done = reconcile.apply(api, plan, Repo(), "123", "trunk")
+    assert done[0] == "started the E2E run: alpha, beta" and len(done) == 5
+    assert api.calls.index("POST /repos/o/r/actions/workflows/e2e.yml/dispatches") < api.calls.index(
+        "POST /repos/o/r/check-runs"
+    ), "the run is started before a check says it was"
+    assert reconcile.apply(api, plan, Repo(), "123", "trunk")[1:] == (), "the second time every check is kept"
+
+
+def test_a_run_started_a_moment_ago_is_not_started_again_and_a_lost_one_is(policy: Any) -> None:
+    api = Api()
+    api.own = [
+        {"id": 5, "name": "E2E", "status": "in_progress", "external_id": "started:1000", "output": {"title": "x"}}
+    ]
+    plan = look(api, policy, now=1000 + 599)
+    assert plan.start == () and checks_of(plan)["E2E"] == ("in_progress", "", "starting the E2E run")
+    assert plan.checks[0].external_id == "started:1000", "the mark is kept, not moved"
+    assert look(api, policy, now=1000 + 601).start == ("alpha", "beta"), "after ten minutes without a run"
+
+
+def test_once_there_is_a_run_its_jobs_are_the_truth(policy: Any) -> None:
+    api = Api()
+    api.e2e_runs = [
+        {"id": 40, "display_title": f"Autopilot E2E · #7 · {SHA}", "status": "in_progress", "html_url": "https://r/40"},
+        {"id": 41, "display_title": f"Autopilot E2E · #8 · {SHA}", "status": "completed"},  # another pull request
+    ]
+    api.e2e_jobs = {40: [job("verify"), job("alpha", conclusion="failure"), job("beta", "in_progress", None),
+                         job("gamma", conclusion="skipped")]}  # fmt: skip
+    plan = look(api, policy, action=Action.WAIT_APPROVAL)
+    assert plan.start == ()
+    assert checks_of(plan) == {
+        "E2E": ("completed", "failure", "failed: alpha"),
+        "CI Autopilot": ("completed", "failure", "E2E failed"),
+        "E2E / Alpha": ("completed", "failure", "Failure"),
+        "E2E / Beta": ("in_progress", "", "In progress"),
+    }
+    assert plan.checks[0].url == "https://r/40"
+
+
+@pytest.mark.parametrize(
+    ("jobs", "status", "expected"),
+    [
+        ([job("verify", conclusion="failure")], "completed", "failed"),
+        ([job("verify"), job("alpha")], "completed", "passed"),
+        ([job("verify"), job("alpha"), job("beta", "queued", None)], "in_progress", "running"),
+        ([job("verify")], "in_progress", "running"),
+        ([job("verify"), job("alpha", conclusion="skipped")], "completed", "failed"),  # ended and ran nothing
+        ([job("verify"), job("alpha", conclusion="cancelled")], "completed", "failed"),
+    ],
+)
+def test_the_state_of_an_e2e_run(jobs: list[dict[str, Any]], status: str, expected: str) -> None:
+    run = reconcile.E2eRun(1, status, "", "", {j["name"]: (j["status"], j["conclusion"] or "", "") for j in jobs})
+    assert reconcile.run_state(run)[0] == expected
+
+
+def test_a_closed_pull_request_gets_nothing(policy: Any) -> None:
+    api = Api()
+    plan = look(api, policy, action=Action.SKIP_CLOSED, state="closed")
+    assert plan.checks == () and plan.start == () and reconcile.apply(api, plan, Repo(), "123", "trunk") == ()
+    assert api.calls == []
+
+
+def test_a_start_that_github_refuses_writes_no_check(policy: Any) -> None:
+    api = Api()
+    api.dispatch_status = 422
+    with pytest.raises(GitHubError):
+        reconcile.apply(api, look(api, policy), Repo(), "123", "trunk")
+    assert "POST /repos/o/r/check-runs" not in api.calls
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "allowed"),
+    [
+        ("GET", "/repos/o/r/pulls/7", True),
+        ("POST", "/repos/o/r/check-runs", True),
+        ("PATCH", "/repos/o/r/check-runs/12", True),
+        ("POST", "/repos/o/r/actions/workflows/e2e.yml/dispatches", True),
+        ("POST", "/repos/o/r/actions/jobs/9/rerun", True),
+        ("POST", "/repos/o/r/actions/runs/9/cancel", True),
+        ("PUT", "/repos/o/r/pulls/7/merge", False),
+        ("POST", "/repos/o/r/pulls/7/reviews", False),
+        ("POST", "/repos/o/r/issues/7/comments", False),
+        ("POST", "/repos/o/r/issues/7/labels", False),
+        ("PUT", "/repos/o/r/contents/README.md", False),
+        ("DELETE", "/repos/o/r/actions/runs/9", False),
+        ("POST", "/repos/o/r/check-runs/../pulls/7/merge", False),
+        ("POST", "/graphql", False),
+    ],
+)
+def test_the_service_may_only_write_checks_and_start_or_stop_runs(method: str, path: str, allowed: bool) -> None:
+    from osac_ci.service.writer import Allowed, RefusedWrite
+
+    sent: list[str] = []
+
+    class Any200:
+        def request(self, m: str, p: str, **_: Any) -> Response:
+            sent.append(f"{m} {p}")
+            return Response(200, {}, {})
+
+    writer = Allowed(Any200())
+    if allowed:
+        assert writer.request(method, path).status == 200 and sent == [f"{method} {path}"]
+    else:
+        with pytest.raises(RefusedWrite):
+            writer.request(method, path)
+        assert sent == [], "refused before it leaves the process"
+
+
+def test_a_check_is_changed_only_when_it_differs() -> None:
+    from osac_ci.service.writer import Check, Existing, differs
+
+    have = Existing(1, "completed", "success", "Passed", "https://u", "", "")
+    assert not differs(Check("x", "completed", "success", "Passed"), have), "no link wanted: the old one is fine"
+    assert differs(Check("x", "completed", "failure", "Passed"), have)
+    assert differs(Check("x", "in_progress", "", "Passed"), have)
+    assert differs(Check("x", "completed", "success", "Other"), have)
+    assert differs(Check("x", "completed", "success", "Passed", url="https://v"), have)
+    assert not differs(Check("x", "in_progress", "success", "T"), Existing(1, "in_progress", "", "T", "", "", ""))
+
+
+def test_a_run_whose_verify_job_refused_the_commit_fails_at_once_and_says_why() -> None:
+    jobs = {"verify": ("completed", "failure", ""), "alpha": ("queued", "", "")}  # the run has not ended yet
+    state, why = reconcile.run_state(reconcile.E2eRun(1, "in_progress", "", "", jobs))
+    assert state == "failed" and "refused the commit" in why

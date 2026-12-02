@@ -17,19 +17,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from osac_ci.github.api import GitHubError, check_repo, paginate
+from osac_ci.github.api import GitHubError, check_repo, get, paginate
 from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
-from osac_ci.service.reconcile import Policies, reconcile
-from osac_ci.service.webhook import Target, signature_ok, target_of
+from osac_ci.service.reconcile import Policies, apply, reconcile
+from osac_ci.service.webhook import RUN_TITLE, SHA, Target, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
+from osac_ci.service.writer import Allowed
 
 MAX_BODY = 25 * 1024 * 1024  # GitHub caps a delivery at 25 MB
 DELIVERIES_KEPT = 10_000  # how many delivery ids are remembered to drop a delivery sent twice
 
-# A key of work: ("pr", repo, number) to look at a pull request, or ("sha", repo, sha) to find the pull requests of a
-# commit first (a lookup is a request to GitHub, so it is done by a worker and not while GitHub waits for the answer).
+# A key of work: ("pr", repo, number) to look at a pull request, ("sha", repo, sha) to find the pull requests of a
+# commit first, or ("run", repo, run id) to find the pull request of a run by its name (a lookup is a request to GitHub,
+# so it is done by a worker and not while GitHub waits for the answer).
 Key = tuple[str, str, int | str]
 
 
@@ -65,11 +67,12 @@ class Service:
         *,
         policies: Policies | None = None,
         reconcile_fn: Callable[..., Any] = reconcile,
+        apply_fn: Callable[..., tuple[str, ...]] = apply,
         say: Callable[..., None] = log,
     ) -> None:
         self.config, self._secret, self._clients = config, secret, clients
         self._policies = policies or Policies()
-        self._reconcile, self._say = reconcile_fn, say
+        self._reconcile, self._apply, self._say = reconcile_fn, apply_fn, say
         self.dirty: Dirty[Key] = Dirty()
         self.seen = Seen()
 
@@ -102,7 +105,9 @@ class Service:
     def mark(self, target: Target) -> None:
         for number in target.numbers:
             self.dirty.mark(("pr", target.repo, number))
-        if not target.numbers and target.head_sha:
+        if not target.numbers and target.run_id:
+            self.dirty.mark(("run", target.repo, target.run_id))
+        elif not target.numbers and target.head_sha:
             self.dirty.mark(("sha", target.repo, target.head_sha))
 
     # --- work -------------------------------------------------------------------------------------------------------
@@ -113,6 +118,14 @@ class Service:
 
     def handle(self, key: Key) -> None:
         kind, repo, which = key
+        if kind == "run":
+            run = get(self._clients.client_for(repo), f"/repos/{check_repo(repo)}/actions/runs/{int(which)}")
+            title = RUN_TITLE.fullmatch(str(run.get("display_title") or ""))
+            if title:
+                self.dirty.mark(("pr", repo, int(title["number"])))
+            elif SHA.fullmatch(str(run.get("head_sha") or "")):
+                self.dirty.mark(("sha", repo, str(run["head_sha"])))
+            return
         if kind == "sha":
             numbers = [int(p["number"]) for p in self.open_pulls(repo) if (p.get("head") or {}).get("sha") == which]
             self._say("found", repo=repo, sha=str(which)[:12], prs=numbers)
@@ -122,8 +135,14 @@ class Service:
         settings = self.config.repos[repo]
         client = self._clients.client_for(repo)
         policy = self._policies.get(client, repo, settings.policy)
-        plan = self._reconcile(client, repo, int(which), policy, settings)
-        self._say("plan", dry_run=self.config.dry_run, **plan.as_dict())
+        plan = self._reconcile(client, repo, int(which), policy, settings, app_id=self.config.app.id)
+        if self.config.dry_run:
+            self._say("plan", dry_run=True, **plan.as_dict())
+            return
+        writer = Allowed(client)
+        branch = str(get(client, f"/repos/{check_repo(repo)}").get("default_branch") or "main") if plan.start else ""
+        done = self._apply(writer, plan, settings, self.config.app.id, branch)
+        self._say("applied", **plan.as_dict(), done=list(done))
 
     def failed(self, key: Key, exc: Exception) -> None:
         self._say("error", key=list(key), error=f"{type(exc).__name__}: {exc}")
