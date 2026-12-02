@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from osac_ci.github.api import GitHubError, check_repo, paginate
+from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.reconcile import Policies, reconcile
@@ -198,6 +199,15 @@ def serve(config_path: Path, token: str = "") -> int:
             service.sweep()
 
     threading.Thread(target=sweeping, name="sweep", daemon=True).start()
+    if config.relay_url:
+        secret = read_secret(config.webhook_secret_file)
+        threading.Thread(
+            target=relay.run,
+            args=(config.relay_url, secret, service.receive, log),
+            kwargs={"stopped": stop.is_set},
+            name="relay",
+            daemon=True,
+        ).start()
     httpd = ThreadingHTTPServer((config.listen.host, config.listen.port), handler_for(service))
 
     def shutdown(_signum: int, _frame: object) -> None:
@@ -207,7 +217,8 @@ def serve(config_path: Path, token: str = "") -> int:
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    log("started", host=config.listen.host, port=config.listen.port, repos=sorted(config.repos), dry_run=config.dry_run)
+    log("started", host=config.listen.host, port=config.listen.port, repos=sorted(config.repos), dry_run=config.dry_run,
+        relay=bool(config.relay_url))  # fmt: skip
     service.sweep()  # a start is a restart: look at everything once
     httpd.serve_forever()
     log("stopped")

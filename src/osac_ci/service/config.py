@@ -62,6 +62,9 @@ class Config(_Strict):
     sweep_seconds: int = Field(default=300, ge=30)  # every open pull request is looked at again this often
     workers: int = Field(default=4, ge=1, le=32)
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
+    # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
+    # posts to the endpoint.
+    relay_url: str | None = Field(default=None, pattern=r"^https://smee\.io/[A-Za-z0-9]+$")
 
     @field_validator("repos")
     @classmethod

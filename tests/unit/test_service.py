@@ -591,3 +591,61 @@ def test_a_policy_is_read_again_only_after_a_minute() -> None:
     assert policies.get(None, "o/r", "p.yml") is first  # type: ignore[arg-type]
     clock["now"] = 61
     assert policies.get(None, "o/r", "p.yml") is not first and reads == ["o/r", "o/r"]  # type: ignore[arg-type]
+
+
+# the relay -----------------------------------------------------------------------------------------------------------
+
+
+def sse(*objects: Mapping[str, Any]) -> list[str]:
+    lines = ["event: ready\n", "data: {}\n", "\n"]
+    for obj in objects:
+        lines += [f"data: {json.dumps(obj)}\n", "\n"]
+    return lines
+
+
+def relayed(body: Mapping[str, Any], event: str = "pull_request", secret: bytes = SECRET, delivery: str = "r1") -> dict:
+    raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    return {"x-github-event": event, "x-github-delivery": delivery, "x-hub-signature-256": signed(raw, secret),
+            "body": body}  # fmt: skip
+
+
+def test_a_relayed_delivery_is_written_back_in_githubs_form_and_its_signature_checked() -> None:
+    got: list[tuple[str, str, bytes, str | None]] = []
+    said: list[str] = []
+    good = relayed({"action": "opened", "title": "café ünïcode", "n": 1})
+    ascii_raw = json.dumps({"t": "é"}, separators=(",", ":")).encode()  # a body GitHub sent with \\u escapes
+    escaped = {"x-github-event": "issue_comment", "x-github-delivery": "r3", "x-hub-signature-256": signed(ascii_raw),
+               "body": {"t": "é"}}  # fmt: skip
+    forged = relayed({"action": "opened"}, secret=b"not-ours", delivery="r2")
+    relay_lines = sse(good, forged, escaped, {"body": {"x": 1}})  # the last one is not a delivery
+    from osac_ci.service import relay
+
+    relay.forward(relay_lines, SECRET, lambda *a: got.append(a) or 202, lambda kind, **f: said.append(kind))
+    assert [(e, d) for e, d, _, _ in got] == [("pull_request", "r1"), ("issue_comment", "r3")]
+    assert got[0][2] == json.dumps(good["body"], separators=(",", ":"), ensure_ascii=False).encode()
+    assert got[1][2] == ascii_raw
+    assert said == ["refused"], "the forged one"
+
+
+def test_the_relay_connects_again_with_a_growing_pause_until_stopped() -> None:
+    from osac_ci.service import relay
+
+    calls: list[str] = []
+    pauses: list[float] = []
+
+    def connect(url: str) -> list[str]:
+        calls.append(url)
+        if len(calls) < 3:
+            raise OSError("reset")  # two failures in a row: the pause doubles
+        return []
+
+    relay.run("https://smee.io/x", SECRET, lambda *a: 202, lambda kind, **f: None, stopped=lambda: len(calls) >= 3,
+              connect=connect, sleep=pauses.append)  # fmt: skip
+    assert len(calls) == 3 and pauses == [2.0, 4.0]
+
+
+def test_the_relay_must_be_a_smee_channel() -> None:
+    assert parse_config(CONFIG + "relay_url: https://smee.io/abc123\n").relay_url == "https://smee.io/abc123"
+    for bad in ("http://smee.io/abc", "https://evil.example/abc", "https://smee.io/abc/../x"):
+        with pytest.raises(ConfigError):
+            parse_config(CONFIG + f"relay_url: {bad}\n")

@@ -1,0 +1,25 @@
+# Quadlet unit of the Autopilot service, for the `autopilot` user: ~/.config/containers/systemd/autopilot.container.
+# `systemctl --user daemon-reload && systemctl --user start autopilot` (lingering is on for the user, so it runs with no
+# login). The configuration and the secrets are mounted read-only; the container gets no capability and a read-only
+# root, and its port is published on the host's loopback only.
+[Unit]
+Description=Autopilot (osac-ci), proof of concept
+After=network-online.target
+
+[Container]
+Image=localhost/osac-autopilot:poc
+ContainerName=osac-autopilot
+Volume=%h/service/config.yml:/config/config.yml:ro,Z
+Volume=%h/secrets:/secrets:ro,Z
+PublishPort=127.0.0.1:18086:8086
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,10 @@
+# The service's configuration (proof of concept): ~/service/config.yml of the `autopilot` user, mounted at /config.
+listen: {host: 0.0.0.0, port: 8086}  # inside the container; the host publishes it on 127.0.0.1:18086 only
+webhook_secret_file: /secrets/webhook-secret
+app: {id: "6019425", key_file: /secrets/app-key.pem, login: "ci-autopilot[bot]"}
+relay_url: https://smee.io/rw7jJpIslkxQ5DI  # the host has no public name: deliveries come through this channel
+repos:
+  osac-project/osac-ci-rehearsal: {policy: .github/autopilot-poc.yml, ci_workflow: ci.yml}
+sweep_seconds: 300
+workers: 2
+dry_run: true  # P1: it logs what it would do and writes nothing
