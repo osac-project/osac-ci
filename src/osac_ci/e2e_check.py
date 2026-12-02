@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
@@ -464,13 +466,34 @@ def latest_check(client: GitHubClient, repo: str, sha: str, kind: str = "statuse
     return existing_from(status) if status is not None else None
 
 
-def run_is_alive(client: GitHubClient, repo: str, run_id: int) -> bool:
+QUEUED_TOO_LONG = 30 * 60  # seconds a run may wait in the queue before it no longer counts as one that will answer
+
+
+def _age(created: object, now: float) -> float | None:
+    if not isinstance(created, str):
+        return None
+    try:
+        return now - datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def run_is_alive(client: GitHubClient, repo: str, run_id: int, now: Callable[[], float] = time.time) -> bool:
+    """Whether a workflow run still goes and so will write its own answer. A run that has been queued for longer than
+    ``QUEUED_TOO_LONG`` does not count: GitHub can leave a run in the queue for hours (and refuse to cancel it), and its
+    claim on the E2E check would then hold the check for ever, with every suite that ends leaving it alone."""
     response = client.request("GET", f"/repos/{check_repo(repo)}/actions/runs/{run_id}")
     if response.status == 404:
         return False
     if not 200 <= response.status < 300 or not isinstance(response.data, dict):
         raise GitHubError(response.status, f"GET the workflow run {run_id}")
-    return str(response.data.get("status")) != "completed"
+    status = str(response.data.get("status"))
+    if status == "completed":
+        return False
+    if status in ("queued", "waiting", "pending"):
+        age = _age(response.data.get("created_at"), now())
+        return age is None or age <= QUEUED_TOO_LONG
+    return True
 
 
 def post_status(
