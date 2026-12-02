@@ -884,3 +884,18 @@ def test_a_run_whose_verify_job_refused_the_commit_fails_at_once_and_says_why() 
     jobs = {"verify": ("completed", "failure", ""), "alpha": ("queued", "", "")}  # the run has not ended yet
     state, why = reconcile.run_state(reconcile.E2eRun(1, "in_progress", "", "", jobs))
     assert state == "failed" and "refused the commit" in why
+
+
+def test_a_repository_without_the_e2e_workflow_has_no_run() -> None:
+    class NoWorkflow:
+        def request(self, method: str, path: str, **_: Any) -> Response:
+            return Response(404, {"message": "Not Found"}, {})
+
+    assert reconcile.e2e_run(NoWorkflow(), "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
+
+    class Broken:
+        def request(self, method: str, path: str, **_: Any) -> Response:
+            return Response(502, {}, {})
+
+    with pytest.raises(GitHubError):
+        reconcile.e2e_run(Broken(), "o/r", 7, SHA, "e2e.yml")  # type: ignore[arg-type]

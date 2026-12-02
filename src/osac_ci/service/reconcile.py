@@ -169,7 +169,12 @@ def e2e_run(client: GitHubClient, repo: str, number: int, sha: str, workflow: st
     the default branch, so it is found by its name, which the service chose when it started it."""
     title = E2E_TITLE.format(number=number, sha=sha)
     path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
-    page = get(client, path, {"event": "workflow_dispatch", "per_page": "100"})
+    answer = client.request("GET", path, params={"event": "workflow_dispatch", "per_page": "100"})
+    if answer.status == 404:
+        return None  # the repository has no E2E workflow (yet): no run
+    if answer.status != 200 or not isinstance(answer.data, Mapping):
+        raise GitHubError(answer.status, f"GET {path}")
+    page = answer.data
     runs = [r for r in page.get("workflow_runs") or [] if isinstance(r, Mapping) and r.get("display_title") == title]
     if not runs:
         return None
