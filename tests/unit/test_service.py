@@ -1265,3 +1265,38 @@ def test_the_checks_the_service_writes_are_not_requirements_the_e2e_waits_for(po
 
     reconcile.reconcile(Api(), "o/r", 7, policy, Repo(), app_id="123", fetch=fetch, decide_fn=decide_fn)  # type: ignore[arg-type]
     assert seen == [("lint",)], "another repository's required checks still count"
+
+
+def test_a_push_stops_the_e2e_runs_of_the_older_commits_of_the_pull_request(policy: Any) -> None:
+    api = Api()
+    old, other = "9" * 40, "8" * 40
+    api.e2e_runs = [
+        {"id": 51, "display_title": f"Autopilot E2E · #7 · {old}", "status": "in_progress"},  # stale: stop it
+        {"id": 52, "display_title": f"Autopilot E2E · #7 · {old}", "status": "completed"},  # ended: nothing to stop
+        {"id": 53, "display_title": f"Autopilot E2E · #8 · {old}", "status": "in_progress"},  # another pull request
+        {"id": 54, "display_title": f"Autopilot E2E · #7 · {SHA}", "status": "in_progress"},  # the head's own run
+        {"id": 55, "display_title": f"Autopilot E2E queue · #7 · {other}", "status": "in_progress"},  # a queue entry
+        {"id": 56, "display_title": "something else", "status": "in_progress"},
+    ]
+    api.e2e_jobs = {54: [job("verify"), job("alpha", "in_progress", None)]}
+    plan = look(api, policy, action=Action.WAIT_APPROVAL)
+    assert plan.cancel == (51,)
+    sent: list[str] = []
+
+    class Recorder(Api):
+        def request(self, method: str, path: str, **kw: Any) -> Response:
+            if path.endswith("/cancel"):
+                sent.append(path)
+                return Response(202, {}, {})
+            return api.request(method, path, **kw)
+
+    done = reconcile.apply(Recorder(), plan, Repo(), "123", "trunk")
+    assert sent == ["/repos/o/r/actions/runs/51/cancel"] and "cancelled the run 51 of an older commit" in done
+
+
+def test_a_run_list_that_cannot_be_read_stops_nothing() -> None:
+    class NoList:
+        def request(self, method: str, path: str, **_: Any) -> Response:
+            return Response(502, {}, {})
+
+    assert reconcile.stale_runs(NoList(), "o/r", 7, SHA, "e2e.yml") == ()  # type: ignore[arg-type]

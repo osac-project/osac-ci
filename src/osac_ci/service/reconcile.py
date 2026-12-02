@@ -67,6 +67,7 @@ class Plan:
     start: tuple[str, ...]  # the suites the E2E run would start
     actions: tuple[str, ...]  # what the service would write or start, in words
     checks: tuple[Check, ...] = ()  # the check runs that should be on the head commit
+    cancel: tuple[int, ...] = ()  # E2E runs of older commits of this pull request that still go: a push made them stale
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -419,8 +420,28 @@ def reconcile(
     gate_state, gate_why = gate(ci, e2e, inputs.draft)
     checks = (check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker),
               check_of(GATE, gate_state, gate_why), *line_checks)  # fmt: skip
+    stale = stale_runs(client, repo, number, sha, settings.e2e_workflow)
     return Plan(repo, number, sha, True, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why, decision.action.value,
-                start, actions_of(checks, start), checks)  # fmt: skip
+                start, actions_of(checks, start), checks, stale)  # fmt: skip
+
+
+STALE_RUN = re.compile(r"Autopilot E2E · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")
+
+
+def stale_runs(client: GitHubClient, repo: str, number: int, sha: str, workflow: str) -> tuple[int, ...]:
+    """The runs of the E2E workflow for an older commit of this pull request that have not ended: after a push they
+    test a commit that is no longer the head, and hold runners for nothing. Read from the list of runs, which can be
+    behind: one it does not show yet is found by a later look."""
+    path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
+    answer = client.request("GET", path, params={"event": "workflow_dispatch", "per_page": "100"})
+    if answer.status != 200 or not isinstance(answer.data, Mapping):
+        return ()  # no workflow, or a list that cannot be read now: nothing is stopped on a guess
+    found: list[int] = []
+    for run in answer.data.get("workflow_runs") or []:
+        title = STALE_RUN.fullmatch(str(run.get("display_title") or "")) if isinstance(run, Mapping) else None
+        if title and int(title["number"]) == number and title["sha"] != sha and run.get("status") != "completed":
+            found.append(int(run["id"]))
+    return tuple(sorted(found))
 
 
 def apply(client: GitHubClient, plan: Plan, settings: Repo, app_id: str, branch: str) -> tuple[str, ...]:
@@ -438,6 +459,13 @@ def apply(client: GitHubClient, plan: Plan, settings: Repo, app_id: str, branch:
         how = put_check(client, plan.repo, plan.head_sha, check, own.get(check.name))
         if how != "kept":
             done.append(f"{how} {check.name}: {check.conclusion or check.status} ({check.title})")
+    for run_id in plan.cancel:
+        answer = client.request("POST", f"/repos/{check_repo(plan.repo)}/actions/runs/{run_id}/cancel")
+        done.append(
+            f"cancelled the run {run_id} of an older commit"
+            if answer.status in (202, 409)
+            else f"could not cancel run {run_id}"
+        )
     return tuple(done)
 
 
