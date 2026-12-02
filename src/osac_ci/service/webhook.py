@@ -68,12 +68,13 @@ def _from_run(run: Mapping[str, Any], repo: str) -> Target:
 
 
 def target_of(event: str, payload: Mapping[str, Any], app_login: str = "") -> Target | None:
-    """The pull requests a delivery is about, or None when it is about none that the service looks after. An event the
-    app caused itself (``app_login``, such as ``osac-ci[bot]``) is ignored, so that the service never wakes itself
-    up."""
+    """The pull requests a delivery is about, or None when it is about none that the service looks after. A check the
+    app wrote itself (``app_login``, such as ``osac-ci[bot]``) is ignored, so that the service never wakes itself up
+    with its own writes; the runs it starts are not, since their jobs are what it follows."""
     repo = _repo(payload)
     sender = payload.get("sender")
-    if not repo or (app_login and isinstance(sender, Mapping) and sender.get("login") == app_login):
+    own = app_login and isinstance(sender, Mapping) and sender.get("login") == app_login
+    if not repo or (own and event in ("check_suite", "check_run")):
         return None
     if event in ("pull_request", "pull_request_review"):
         pr = payload.get("pull_request")

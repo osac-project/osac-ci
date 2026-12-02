@@ -101,10 +101,17 @@ def test_a_delivery_about_no_pull_request_is_ignored(event: str, payload: dict[s
     assert webhook.target_of(event, payload) is None
 
 
-def test_what_the_app_did_itself_does_not_wake_it() -> None:
-    payload = {**repo(pull_request={"number": 7}), "sender": {"login": "autopilot-poc[bot]"}}
-    assert webhook.target_of("pull_request", payload, "autopilot-poc[bot]") is None
-    assert webhook.target_of("pull_request", payload, "") == webhook.Target("o/r", (7,))
+def test_a_check_the_app_wrote_does_not_wake_it_but_a_run_it_started_does() -> None:
+    app = {"sender": {"login": "autopilot-poc[bot]"}}
+    suite = {**repo(check_suite={"pull_requests": [{"number": 7}], "head_sha": SHA}), **app}
+    assert webhook.target_of("check_suite", suite, "autopilot-poc[bot]") is None
+    assert webhook.target_of("check_suite", suite, "") == webhook.Target("o/r", (7,))
+    # Found live: the jobs of the E2E run the app started come with the app as sender, and they are what it follows.
+    job = {**repo(workflow_job={"head_sha": SHA, "run_id": 5}), **app}
+    assert webhook.target_of("workflow_job", job, "autopilot-poc[bot]") == webhook.Target("o/r", (), SHA, 5)
+    title = f"Autopilot E2E · #7 · {SHA}"
+    run = {**repo(workflow_run={"pull_requests": [], "head_sha": "c" * 40, "display_title": title}), **app}
+    assert webhook.target_of("workflow_run", run, "autopilot-poc[bot]") == webhook.Target("o/r", (7,))
 
 
 def test_a_commit_is_looked_up_only_when_the_delivery_named_no_pull_request() -> None:
