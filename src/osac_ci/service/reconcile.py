@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import tempfile
 import threading
 import time
@@ -81,19 +82,65 @@ class Plan:
         }  # fmt: skip
 
 
-def ci_state(client: GitHubClient, repo: str, sha: str, workflow: str, sum_job: str = "") -> CiState:
-    """The newest run of ``workflow`` for the commit on a pull request, and its latest jobs. One run holds every cheap
-    job, so this is two requests, whatever the number of jobs. ``sum_job`` is a job that only adds the others up: it is
-    not one of them."""
+ACTIONS_APP_ID = "15368"  # GitHub Actions: the app of the check runs that are the jobs of a workflow run
+_RUN_OF_JOB = re.compile(r"/actions/runs/(?P<id>[0-9]+)/")
+
+
+def ci_runs(
+    client: GitHubClient, repo: str, sha: str, workflow: str
+) -> list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]]:
+    """The runs of ``workflow`` for the commit (pull request or merge queue), newest first, each with its latest jobs.
+
+    The list of a workflow's runs can be minutes behind: a merge queue entry's run is not in it while its jobs are
+    already running. The jobs are check runs of GitHub Actions on the commit, and those are there at once, so when the
+    list has no run they are read instead (each names its run in its link; the run is then read by its id)."""
     path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
-    runs = [r for r in paginate(client, path, key="workflow_runs", params={"head_sha": sha}) if isinstance(r, Mapping)]
-    runs = [r for r in runs if r.get("event") in ("pull_request", "merge_group") and isinstance(r.get("id"), int)]
-    if not runs:
+    listed = [
+        r for r in paginate(client, path, key="workflow_runs", params={"head_sha": sha}) if isinstance(r, Mapping)
+    ]
+    runs = [r for r in listed if r.get("event") in ("pull_request", "merge_group") and isinstance(r.get("id"), int)]
+    if runs:
+        runs.sort(key=lambda r: int(r["id"]), reverse=True)
+        return [
+            (
+                r,
+                list(
+                    paginate(
+                        client,
+                        f"/repos/{repo}/actions/runs/{int(r['id'])}/jobs",
+                        key="jobs",
+                        params={"filter": "latest"},
+                    )
+                ),
+            )
+            for r in runs[:1]
+        ]
+    checks = paginate(client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
+                      params={"app_id": ACTIONS_APP_ID, "filter": "latest"})  # fmt: skip
+    by_run: dict[int, list[Mapping[str, Any]]] = {}
+    for check in checks:
+        found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))
+        if found:
+            by_run.setdefault(int(found["id"]), []).append(check)
+    out: list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]] = []
+    for run_id in sorted(by_run, reverse=True):
+        run = get(client, f"/repos/{repo}/actions/runs/{run_id}")
+        if (
+            isinstance(run, Mapping)
+            and str(run.get("path") or "").endswith(f"/{workflow}")
+            and run.get("event") in ("pull_request", "merge_group")
+        ):
+            out.append((run, by_run[run_id]))
+    return out[:1]
+
+
+def ci_state(client: GitHubClient, repo: str, sha: str, workflow: str, sum_job: str = "") -> CiState:
+    """The newest run of ``workflow`` for the commit, and its latest jobs. ``sum_job`` is a job that only adds the
+    others up: it is not one of them."""
+    found = ci_runs(client, repo, sha, workflow)
+    if not found:
         return CiState("none")
-    run = max(runs, key=lambda r: int(r["id"]))
-    jobs = paginate(
-        client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
-    )
+    run, jobs = found[0]
     passed, failed, running = 0, [], []
     for job in jobs:
         name = str(job.get("name") or "")

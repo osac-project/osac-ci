@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import quote
 
 from osac_ci.e2e_start import suites_for_files
-from osac_ci.github.api import GitHubClient, GitHubError, check_repo, paginate
+from osac_ci.github.api import GitHubClient, GitHubError, check_repo
 from osac_ci.policy import Policy
 from osac_ci.service.config import Repo
 from osac_ci.service.reconcile import (
@@ -32,6 +32,7 @@ from osac_ci.service.reconcile import (
     STARTED,
     CiState,
     check_of,
+    ci_runs,
     ci_state,
     find_run,
     gate,
@@ -117,8 +118,7 @@ def entry_files(client: GitHubClient, repo: str, base: str, head: str) -> tuple[
 
 
 def _live_ci_runs(client: GitHubClient, repo: str, sha: str, workflow: str) -> tuple[int, ...]:
-    path = f"/repos/{check_repo(repo)}/actions/workflows/{quote(workflow, safe='')}/runs"
-    runs = paginate(client, path, key="workflow_runs", params={"head_sha": sha, "event": "merge_group"})
+    runs = [run for run, _ in ci_runs(client, repo, sha, workflow) if run.get("event") == "merge_group"]
     return tuple(int(r["id"]) for r in runs if r.get("status") != "completed" and isinstance(r.get("id"), int))
 
 

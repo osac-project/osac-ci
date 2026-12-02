@@ -471,6 +471,8 @@ def test_a_secret_file_is_read_without_its_newline_and_must_not_be_empty(tmp_pat
 class RunsApi:
     def __init__(self, runs: list[dict[str, Any]], jobs: dict[int, list[dict[str, Any]]]) -> None:
         self.runs, self.jobs = runs, jobs
+        self.checks: list[dict[str, Any]] = []  # the jobs as check runs of GitHub Actions on the commit
+        self.by_id: dict[int, dict[str, Any]] = {}  # runs that can be read by their id but are not in the list
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if path == "/repos/o/r/actions/workflows/ci.yml/runs":
@@ -479,6 +481,11 @@ class RunsApi:
         if path.startswith("/repos/o/r/actions/runs/") and path.endswith("/jobs"):
             assert (params or {}).get("filter") == "latest"
             return Response(200, {"jobs": self.jobs[int(path.split("/")[-2])]}, {})
+        if path == f"/repos/o/r/commits/{SHA}/check-runs":
+            assert (params or {}).get("app_id") == "15368", "the jobs are check runs of GitHub Actions"
+            return Response(200, {"check_runs": self.checks}, {})
+        if path.startswith("/repos/o/r/actions/runs/") and path.rsplit("/", 1)[1].isdigit():
+            return Response(200, self.by_id[int(path.rsplit("/", 1)[1])], {})
         raise AssertionError(path)
 
 
@@ -1141,3 +1148,36 @@ def test_a_run_that_is_still_going_says_what_it_waits_for_and_a_skipped_job_does
     assert reconcile.run_state(waiting, ("alpha",)) == ("running", "waiting for alpha")
     skipped = reconcile.E2eRun(2, "completed", "", "", {"alpha": ("completed", "skipped", "")})
     assert not reconcile.covers(skipped, ("alpha",)) and reconcile.covers(skipped, ())
+
+
+def check(name: str, run_id: int, status: str = "completed", conclusion: str | None = "success") -> dict[str, Any]:
+    return {"name": name, "status": status, "conclusion": conclusion,
+            "html_url": f"https://github.com/o/r/actions/runs/{run_id}/job/{abs(hash(name)) % 1000}"}  # fmt: skip
+
+
+def test_a_run_the_list_does_not_show_yet_is_read_from_the_jobs_on_the_commit() -> None:
+    """Found live: a merge queue entry's CI run is not in the workflow's list for minutes, while its jobs are."""
+    api = RunsApi([], {})
+    api.checks = [check("lint", 55), check("unit", 55, "in_progress", None), check("CI", 55, "queued", None)]
+    api.by_id = {55: {"id": 55, "path": ".github/workflows/ci.yml", "event": "merge_group", "status": "in_progress"}}
+    state = reconcile.ci_state(api, "o/r", SHA, "ci.yml", "CI")  # type: ignore[arg-type]
+    assert (state.state, state.run_id, state.passed, state.running) == ("running", 55, 1, ("unit",))
+    api.checks[1] = check("unit", 55, "completed", "failure")
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml", "CI").failed == ("unit",)  # type: ignore[arg-type]
+
+
+def test_jobs_of_another_workflow_or_run_are_not_the_ci(tmp_path: Path) -> None:
+    api = RunsApi([], {})
+    api.checks = [check("scan", 60), check("lint", 55)]
+    api.by_id = {
+        60: {"id": 60, "path": ".github/workflows/codeql.yml", "event": "pull_request", "status": "completed"},
+        55: {"id": 55, "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed"},
+    }
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").run_id == 55  # type: ignore[arg-type]
+    api.by_id[55]["event"] = "push"  # a run of the same workflow that is not a pull request's or an entry's
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
+    api.by_id[55]["event"] = "pull_request"
+    api.by_id[55]["path"] = ".github/workflows/other.yml"
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
+    api.checks = [{"name": "x", "status": "completed", "conclusion": "success", "html_url": "https://example.com/x"}]
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
