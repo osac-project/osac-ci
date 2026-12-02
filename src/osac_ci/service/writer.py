@@ -120,7 +120,10 @@ def put_check(client: GitHubClient, repo: str, sha: str, want: Check, have: Exis
     repo = check_repo(repo)
     if have is not None and not differs(want, have):
         return "kept"
-    if have is None:
+    # A check run that has a conclusion keeps it when it is set back to in progress, so it would go on counting as
+    # failed (or passed) while a re-run goes. A new check run of the same name is the latest, and it is what counts.
+    reopened = have is not None and have.status == "completed" and want.status != "completed"
+    if have is None or reopened:
         answer = client.request("POST", f"/repos/{repo}/check-runs", body=want.body(sha))
         done = "created"
     else:

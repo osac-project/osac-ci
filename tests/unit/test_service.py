@@ -1221,3 +1221,47 @@ def test_a_dispatched_run_the_list_does_not_show_yet_is_found_on_the_default_bra
     assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
     api.run_by_id[90].update(path=".github/workflows/e2e.yml", event="push")
     assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
+
+
+def test_a_check_that_goes_back_to_running_is_a_new_check_run_and_a_finished_one_is_changed_in_place() -> None:
+    """Found in a drill: a re-run turned a failed check in progress, but it kept its failure conclusion."""
+    from osac_ci.service.writer import Check, Existing, put_check
+
+    sent: list[tuple[str, str]] = []
+
+    class C:
+        def request(self, method: str, path: str, **_: Any) -> Response:
+            sent.append((method, path))
+            return Response(201, {}, {})
+
+    done = Existing(5, "completed", "failure", "failed: alpha", "", "", "")
+    assert put_check(C(), "o/r", SHA, Check("E2E", "in_progress", "", "running: alpha"), done) == "created"  # type: ignore[arg-type]
+    assert sent == [("POST", "/repos/o/r/check-runs")]
+    sent.clear()
+    assert put_check(C(), "o/r", SHA, Check("E2E", "completed", "success", "passed"), done) == "updated"  # type: ignore[arg-type]
+    assert sent == [("PATCH", "/repos/o/r/check-runs/5")]
+    sent.clear()
+    going = Existing(6, "in_progress", "", "starting", "", "", "")
+    assert put_check(C(), "o/r", SHA, Check("E2E", "in_progress", "", "running"), going) == "updated"  # type: ignore[arg-type]
+    assert sent == [("PATCH", "/repos/o/r/check-runs/6")]
+
+
+def test_the_checks_the_service_writes_are_not_requirements_the_e2e_waits_for(policy: Any) -> None:
+    """Found in a drill: the failed gate, a required check, held the E2E back from a re-run for good."""
+    from osac_ci.compare import Requirement
+
+    seen: list[tuple[str, ...]] = []
+
+    def fetch(_client: Any, _policy: Any, _repo: str, _number: int, *, org_client: Any) -> Inputs:
+        from dataclasses import replace
+
+        return replace(
+            inputs(), cheap=(Requirement("CI Autopilot", None), Requirement("E2E", None), Requirement("lint", None))
+        )
+
+    def decide_fn(i: Inputs) -> Decision:
+        seen.append(tuple(r.context for r in i.cheap))
+        return decision(Action.WAIT_APPROVAL)
+
+    reconcile.reconcile(Api(), "o/r", 7, policy, Repo(), app_id="123", fetch=fetch, decide_fn=decide_fn)  # type: ignore[arg-type]
+    assert seen == [("lint",)], "another repository's required checks still count"

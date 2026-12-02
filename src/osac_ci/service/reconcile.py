@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
@@ -379,6 +379,9 @@ def reconcile(
 ) -> Plan:
     repo = check_repo(repo)
     inputs = fetch(client, policy, repo, number, org_client=client)
+    # The checks the service writes itself are not requirements to wait for: the E2E would wait for the gate, which
+    # waits for the E2E (and a failed gate would block a re-run for good).
+    inputs = replace(inputs, cheap=tuple(r for r in inputs.cheap if r.context not in (GATE, E2E_SUM)))
     decision = decide_fn(inputs)
     if inputs.state != "open":
         closed = "the pull request is closed"
