@@ -86,7 +86,14 @@ Resources:
           - Effect: Allow
             Principal: {Service: ecs-tasks.amazonaws.com}
             Action: sts:AssumeRole
-      # Nothing: the service talks to GitHub only. A shared store for the history would be granted here.
+      Policies:
+        - PolicyName: mount-the-history-file-system
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+                Resource: !GetAtt HistoryFileSystem.Arn
 
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -178,6 +185,181 @@ Resources:
         HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
         EvaluateTargetHealth: true
 
+  # The history of the service (see history.py): it must outlive a task, which is replaced when it fails.
+  HistoryFileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      BackupPolicy: {Status: ENABLED}
+      FileSystemTags: [{Key: Name, Value: !Sub "${AWS::StackName}-history"}]
+
+  HistorySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: NFS from the Autopilot tasks only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref TaskSecurityGroup
+
+  HistoryMountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref HistoryFileSystem
+      SubnetId: !Select [0, !Ref SubnetIds]
+      SecurityGroups: [!Ref HistorySecurityGroup]
+
+  HistoryMountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref HistoryFileSystem
+      SubnetId: !Select [1, !Ref SubnetIds]
+      SecurityGroups: [!Ref HistorySecurityGroup]
+
+  HistoryAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref HistoryFileSystem
+      PosixUser: {Uid: "10001", Gid: "10001"}
+      RootDirectory:
+        Path: /autopilot-history
+        CreationInfo: {OwnerUid: "10001", OwnerGid: "10001", Permissions: "750"}
+
+  # Whoever is to be told about a failure subscribes to this topic (an e-mail address, or AWS Chatbot for Slack).
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alarms"
+
+  ErrorsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Logs
+      FilterPattern: '{ $.kind = "error" }'
+      MetricTransformations: [{MetricNamespace: !Sub "Autopilot/${AWS::StackName}", MetricName: Errors, MetricValue: "1", DefaultValue: 0}]
+
+  BrokenViewsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Logs
+      FilterPattern: '{ ($.kind = "comment-error") || ($.kind = "history-error") || ($.kind = "flakes-error") || ($.kind = "replay-error") }'
+      MetricTransformations: [{MetricNamespace: !Sub "Autopilot/${AWS::StackName}", MetricName: ViewErrors, MetricValue: "1", DefaultValue: 0}]
+
+  HeldFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Logs
+      FilterPattern: '{ $.kind = "held" }'
+      MetricTransformations: [{MetricNamespace: !Sub "Autopilot/${AWS::StackName}", MetricName: Held, MetricValue: "1", DefaultValue: 0}]
+
+  SweepFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Logs
+      FilterPattern: '{ $.kind = "swept" }'
+      MetricTransformations: [{MetricNamespace: !Sub "Autopilot/${AWS::StackName}", MetricName: Sweeps, MetricValue: "1", DefaultValue: 0}]
+
+  NoHealthyTargetAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No healthy Autopilot task behind the load balancer for 3 minutes. Webhooks are being refused.
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - {Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName}
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  Target5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The service answered GitHub with a server error five times in five minutes.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - {Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName}
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Looks at pull requests failed ten times in fifteen minutes (GitHub errors, a bad key, a bug). See the log group.
+      Namespace: !Sub "Autopilot/${AWS::StackName}"
+      MetricName: Errors
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  ViewErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A comment, the history, a flake verdict or a replay failed. The checks still work; see the log group.
+      Namespace: !Sub "Autopilot/${AWS::StackName}"
+      MetricName: ViewErrors
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  HeldAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The service held looks back because the GitHub API budget is low or GitHub asked it to stop.
+      Namespace: !Sub "Autopilot/${AWS::StackName}"
+      MetricName: Held
+      Statistic: Sum
+      Period: 600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  HeartbeatAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No sweep has ended for fifteen minutes (it ends every five). The service is down or stuck.
+      Namespace: !Sub "Autopilot/${AWS::StackName}"
+      MetricName: Sweeps
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
   Cluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -195,7 +377,12 @@ Resources:
       TaskRoleArn: !GetAtt TaskRole.Arn
       RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
       Volumes:
-        - Name: scratch  # the only writable place: the config and secrets files, and the history until it has a store
+        - Name: scratch  # the config and secrets files
+        - Name: history
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref HistoryFileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig: {AccessPointId: !Ref HistoryAccessPoint, IAM: ENABLED}
       ContainerDefinitions:
         # A Fargate volume belongs to root: a step that runs first, as root, makes the scratch directory writable, so the
         # service itself can run as an ordinary user.
@@ -222,7 +409,9 @@ Resources:
           ReadonlyRootFilesystem: true
           EntryPoint: [/app/ecs-entrypoint.sh]
           PortMappings: [{ContainerPort: 8086, Protocol: tcp}]
-          MountPoints: [{SourceVolume: scratch, ContainerPath: /tmp}]
+          MountPoints:
+            - {SourceVolume: scratch, ContainerPath: /tmp}
+            - {SourceVolume: history, ContainerPath: /data/history}
           Environment:
             - {Name: AUTOPILOT_CONFIG, Value: !Ref ServiceConfig}
           Secrets:
@@ -247,7 +436,7 @@ Resources:
 
   Service:
     Type: AWS::ECS::Service
-    DependsOn: [WebhookRule, HttpsListener]
+    DependsOn: [WebhookRule, HttpsListener, HistoryMountTargetA, HistoryMountTargetB]
     Properties:
       ServiceName: autopilot
       Cluster: !Ref Cluster
@@ -274,3 +463,7 @@ Outputs:
     Value: !Ref Logs
   ClusterName:
     Value: !Ref Cluster
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  HistoryFileSystemId:
+    Value: !Ref HistoryFileSystem

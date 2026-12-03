@@ -42,6 +42,9 @@ class Repo(_Strict):
     # One comment on each pull request with the panel of the `CI Autopilot` check, written once and changed in place (an
     # edit notifies no one). Needs the app's `issues: write` permission. Off: the panel is only in the check.
     comment: bool = False
+    # Whether the service only says what it would do in this repository (it writes nothing there). Absent: the service's
+    # own `dry_run`, so one service can act on one repository and only watch another.
+    dry_run: bool | None = None
 
     @field_validator("policy")
     @classmethod
@@ -106,6 +109,11 @@ class Config(_Strict):
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
     # posts to the endpoint.
     relay_url: str | None = Field(default=None, pattern=r"^https://smee\.io/[A-Za-z0-9]+$")
+
+    def is_dry(self, repo: str) -> bool:
+        """Whether nothing is written in ``repo``: its own setting, else the service's."""
+        own = self.repos[repo].dry_run
+        return self.dry_run if own is None else own
 
     @field_validator("repos")
     @classmethod

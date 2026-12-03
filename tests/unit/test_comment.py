@@ -324,3 +324,96 @@ def test_a_comment_the_service_already_knows_is_not_reserved_again() -> None:
     world.service._comments[("o/r", 4)] = (9, "known")
     world.service._reserve_comment(Allowed(api), "o/r", 4, fresh=True)  # type: ignore[arg-type]
     assert api.calls == [] and api.items == []
+
+
+# one service, one repository that is written to and one that is only watched ------------------------------------
+
+
+def two_repos(**over: Any) -> World:
+    world = World(comment=True)
+    cfg = world.service.config
+    repos = {
+        **cfg.repos,
+        "o/watched": cfg.repos["o/r"].model_copy(update={"dry_run": True}),
+    }
+    world.service.config = cfg.model_copy(update={"dry_run": False, "repos": repos, **over})
+    return world
+
+
+def test_a_repository_can_be_watched_while_another_is_acted_on() -> None:
+    world = two_repos()
+    assert world.service.config.is_dry("o/watched") is True and world.service.config.is_dry("o/r") is False
+    world = two_repos(dry_run=True)
+    assert world.service.config.is_dry("o/watched") is True and world.service.config.is_dry("o/r") is True
+    cfg = world.service.config
+    live = cfg.model_copy(
+        update={"repos": {**cfg.repos, "o/r": cfg.repos["o/r"].model_copy(update={"dry_run": False})}}
+    )
+    assert live.is_dry("o/r") is False, "its own setting wins over the service's"
+
+
+def test_a_watched_repository_gets_no_comment_and_no_placeholder_while_the_other_does() -> None:
+    world, api, _ = comment_world()
+    cfg = world.service.config
+    world.service.config = cfg.model_copy(
+        update={"repos": {**cfg.repos, "o/r": cfg.repos["o/r"].model_copy(update={"dry_run": True})}}
+    )
+    deliver(world.service, "pull_request", opened())
+    run(world)
+    assert api.calls == [] and api.items == [], "watched: nothing is written, not even the placeholder"
+    assert any(s["kind"] == "plan" and s.get("dry_run") is True for s in world.said)
+    world.service.config = cfg.model_copy(
+        update={"repos": {**cfg.repos, "o/r": cfg.repos["o/r"].model_copy(update={"dry_run": False})}}
+    )
+    deliver(world.service, "pull_request", opened(), delivery="d2")
+    run(world)
+    assert len(api.items) == 1, "acted on: the comment is made"
+
+
+def test_a_person_s_token_is_only_for_a_service_that_writes_nowhere() -> None:
+    from osac_ci.service.config import parse_config
+
+    base = "webhook_secret_file: /s\napp: {id: '1', key_file: /k, login: b}\ndry_run: false\n"
+    cfg = parse_config(base + "repos: {a/b: {dry_run: true}, c/d: {dry_run: true}}\n")
+    assert all(cfg.is_dry(r) for r in cfg.repos)
+    cfg = parse_config(base + "repos: {a/b: {dry_run: true}, c/d: {}}\n")
+    assert not all(cfg.is_dry(r) for r in cfg.repos)
+
+
+def test_a_person_s_token_is_refused_when_any_repository_is_written_to() -> None:
+    import pytest as _pytest
+
+    from osac_ci.service.config import ConfigError, parse_config
+    from osac_ci.service.server import check_token_allowed
+
+    base = "webhook_secret_file: /s\napp: {id: '1', key_file: /k, login: b}\n"
+    check_token_allowed(parse_config(base + "dry_run: true\nrepos: {a/b: {}, c/d: {}}\n"), "tok")
+    check_token_allowed(parse_config(base + "dry_run: false\nrepos: {a/b: {dry_run: true}}\n"), "tok")
+    check_token_allowed(parse_config(base + "dry_run: false\nrepos: {a/b: {}}\n"), "")  # no token: nothing to refuse
+    for text in (
+        "dry_run: true\nrepos: {a/b: {}, c/d: {dry_run: false}}\n",
+        "dry_run: false\nrepos: {a/b: {dry_run: true}, c/d: {}}\n",
+    ):
+        with _pytest.raises(ConfigError):
+            check_token_allowed(parse_config(base + text), "tok")
+
+
+def test_an_entry_look_in_a_watched_repository_writes_nothing() -> None:
+    world, api, _ = comment_world()
+    cfg = world.service.config
+    world.service.config = cfg.model_copy(
+        update={"repos": {**cfg.repos, "o/r": cfg.repos["o/r"].model_copy(update={"dry_run": True})}}
+    )
+
+    class Entry:
+        present, number, sha, gate, gate_why, e2e, e2e_why, ended = False, 0, "a" * 40, "pending", "", "none", "", ()
+        ci = type("Ci", (), {"state": "none"})()
+
+        def as_dict(self) -> dict[str, Any]:
+            return {"pr": 0}
+
+    called: list[str] = []
+    world.service._reconcile_entry = lambda *a, **k: Entry()
+    world.service._apply_entry = lambda *a, **k: called.append("apply") or ()  # type: ignore[func-returns-value]
+    world.service._entry("o/r", "a" * 40)
+    assert called == [] and any(s["kind"] == "entry-plan" for s in world.said)

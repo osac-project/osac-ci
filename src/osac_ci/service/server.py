@@ -334,7 +334,7 @@ class Service:
         client = OneLook(self._clients.client_for(repo))
         with self._lock:
             early = self._early.pop(key, "")
-        if early and settings.comment and not self.config.dry_run:
+        if early and settings.comment and not self.config.is_dry(repo):
             self._reserve_comment(Allowed(client), repo, int(which), fresh=early == "new")
         policy = self._policies.get(client, repo, settings.policy)
         started = self._now()
@@ -342,7 +342,7 @@ class Service:
         with self._lock:
             self._looked[(repo, int(which))] = Looked(started, plan.head_sha, settled(plan))
         plan, verdicts = self._with_flakes(repo, plan, policy.flakes)
-        if self.config.dry_run:
+        if self.config.is_dry(repo):
             self._say("plan", dry_run=True, **plan.as_dict())
             self._remember_look(repo, plan, (), verdicts)
             return
@@ -474,7 +474,7 @@ class Service:
         policy = self._policies.get(client, repo, settings.policy)
         branch = self.default_branch(repo)
         plan = self._reconcile_entry(client, repo, sha, policy, settings, app_id=self.config.app.id, branch=branch)
-        if self.config.dry_run:
+        if self.config.is_dry(repo):
             self._say("entry-plan", dry_run=True, **plan.as_dict())
             return
         done = self._apply_entry(Allowed(client), plan, settings, self.config.app.id, branch)
@@ -614,12 +614,17 @@ def repeat(
             say("error", key=[what], error=f"{type(exc).__name__}: {exc}")
 
 
+def check_token_allowed(config: Config, token: str) -> None:
+    """A person's token replaces the app's, so it may only be used where nothing is written: in every repository."""
+    if token and not all(config.is_dry(r) for r in config.repos):
+        raise ConfigError("a person's token is only for a dry run: the service acts as the app")
+
+
 def serve(config_path: Path, token: str = "") -> int:
     """Run until SIGTERM. ``token`` (a person's token) replaces the app's tokens for a local trial: allowed only with
     ``dry_run``, since such a run must not write anything as that person."""
     config = load_config(config_path)
-    if token and not config.dry_run:
-        raise ConfigError("a person's token is only for a dry run: the service acts as the app")
+    check_token_allowed(config, token)
     if config.history:
         for path in FileSink(config.history.path).prune(config.history.keep_months, time.time()):
             log("history-pruned", file=str(path))
