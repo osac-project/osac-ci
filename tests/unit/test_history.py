@@ -342,3 +342,14 @@ def test_a_job_that_was_skipped_is_counted_apart_and_does_not_pull_the_duration_
     )
     docs = history.summary(history.all_records(tmp_path))["jobs"]["docs"]
     assert docs == {"runs": 1, "failed": 0, "skipped": 1, "median_seconds": 60}
+
+
+def test_a_commit_that_was_never_a_queue_entry_leaves_no_state_but_one_that_left_the_queue_does(tmp_path: Path) -> None:
+    h = make(tmp_path)
+    gone = {"present": ("no", "not in the queue"), "ci": ("none", ""), "gate": ("pending", "not in the queue")}
+    assert h.look(REPO, "entry", None, SHA, gone) == 0, "a stray look at a commit that is no entry"
+    here = {"present": ("yes", ""), "ci": ("running", ""), "gate": ("pending", "waiting for CI")}
+    assert h.look(REPO, "entry", 4, SHA, here) == 3
+    left = {"present": ("no", "not in the queue"), "ci": ("none", ""), "gate": ("pending", "not in the queue")}
+    assert h.look(REPO, "entry", 4, SHA, left) == 2, "it was an entry: that it left (and its CI is gone) is recorded"
+    assert h.look(REPO, "pr", 4, SHA, {"present": ("no", "")}) == 1, "the rule is for entries only"

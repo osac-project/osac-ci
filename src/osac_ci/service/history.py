@@ -163,6 +163,16 @@ class History:
             self._remember(record)
         return len(records)
 
+    def _never_in_the_queue(
+        self, repo: str, scope: str, pr: int | None, sha: str, states: Mapping[str, tuple[str, str]]
+    ) -> bool:
+        """A commit that is not (and was not) a merge queue entry: a look at a commit that turned out to be no entry's
+        (a run on the default branch, a stray event) says nothing about the queue, so it leaves no state behind."""
+        if scope != "entry" or states.get("present", ("yes", ""))[0] != "no":
+            return False
+        with self._lock:
+            return self._last.get(f"state:{scope}:{pr}:{sha}:present") != "yes"
+
     def look(
         self,
         repo: str,
@@ -210,7 +220,7 @@ class History:
                         },
                     )  # fmt: skip
                 )
-        if "states" in self._kinds:
+        if "states" in self._kinds and not self._never_in_the_queue(repo, scope, pr, sha, states):
             for field, (value, why) in states.items():
                 key = f"state:{scope}:{pr}:{sha}:{field}"
                 with self._lock:
