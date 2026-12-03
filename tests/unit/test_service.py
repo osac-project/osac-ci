@@ -367,7 +367,8 @@ def test_the_endpoint_answers_github_and_queues_the_work(said: list[dict[str, An
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("GET", "/healthz")
         answer = conn.getresponse()
-        assert answer.status == 200 and json.loads(answer.read()) == {"pending": 1}
+        state = json.loads(answer.read())
+        assert answer.status == 200 and state["healthy"] is True and state["pending"] == 1
         conn.close()
     finally:
         httpd.shutdown()

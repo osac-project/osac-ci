@@ -28,6 +28,7 @@ class Dirty(Generic[K]):
         self._delay, self._clock = delay, clock
         self._due: dict[K, float] = {}  # in the order first marked
         self._busy: set[K] = set()
+        self._busy_since: dict[K, float] = {}
         self._again: dict[K, float] = {}  # keys marked while a worker held them, and when they are due
         self._closed = False
         self._cond = threading.Condition()
@@ -53,6 +54,7 @@ class Dirty(Generic[K]):
                 if ready is not None:
                     del self._due[ready]
                     self._busy.add(ready)
+                    self._busy_since[ready] = now
                     return ready
                 left = None if deadline is None else deadline - now
                 if left is not None and left <= 0:
@@ -65,6 +67,7 @@ class Dirty(Generic[K]):
     def done(self, key: K) -> None:
         with self._cond:
             self._busy.discard(key)
+            self._busy_since.pop(key, None)
             if key in self._again:
                 due = self._again.pop(key)
                 self._due[key] = min(due, self._due.get(key, due))
@@ -74,6 +77,20 @@ class Dirty(Generic[K]):
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+
+    def oldest_wait(self) -> float:
+        """How long the key that has waited longest has been due without a worker taking it: 0 when nothing is due. It
+        grows when the workers are stuck or too few."""
+        with self._cond:
+            now = self._clock()
+            due = [d for d in self._due.values() if d <= now]
+            return now - min(due) if due else 0.0
+
+    def longest_busy(self) -> float:
+        """How long the look that has gone on longest has been going: a look is seconds, so minutes means stuck."""
+        with self._cond:
+            now = self._clock()
+            return max((now - since for since in self._busy_since.values()), default=0.0)
 
     def pending(self) -> int:
         """How many keys wait for a look (due or not)."""

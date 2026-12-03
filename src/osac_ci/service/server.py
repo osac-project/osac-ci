@@ -11,7 +11,7 @@ import json
 import signal
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -116,9 +116,11 @@ class Service:
     ) -> None:
         self.meter = Meter(clock or time.time)
         self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
+        self.events: Counter[str] = Counter()  # what the service logged, by kind: the counters of /metrics
+        self._raw_say = say
         self._now = clock or time.time
         self._policies = policies or Policies()
-        self._reconcile, self._apply, self._say = reconcile_fn, apply_fn, say
+        self._reconcile, self._apply = reconcile_fn, apply_fn
         self._reconcile_entry, self._apply_entry = reconcile_entry_fn, apply_entry_fn
         self.dirty: Dirty[Key] = Dirty(config.debounce_seconds, clock or time.monotonic)
         self.seen = Seen()
@@ -131,11 +133,53 @@ class Service:
         self._comments: dict[tuple[str, int], tuple[int, str]] = {}  # the panel comment of a pull request: (id, text)
         self._early: dict[Key, str] = {}  # pull requests whose comment is to be made before the look: "new" or "check"
         self._booted = (clock or time.time)()
+        self._swept = self._booted  # when the last sweep ended: a sweep that stopped is a service that is stuck
         self.history: History | None = (
-            History(FileSink(config.history.path), config.history.events, clock or time.time, say)
+            History(FileSink(config.history.path), config.history.events, clock or time.time, self._say)
             if config.history
             else None
         )
+
+    def health(self) -> tuple[bool, dict[str, Any]]:
+        """Whether the service is doing its work. It is not when a look has gone on, or a pull request has waited for
+        one, longer than ``stuck_seconds`` (the workers are stuck), or the sweep has not ended for several rounds."""
+        limit = float(self.config.stuck_seconds)
+        wait, busy = self.dirty.oldest_wait(), self.dirty.longest_busy()
+        swept = self._now() - self._swept
+        why = [
+            text
+            for text, bad in (
+                (f"a pull request has waited {wait:.0f}s for a look", wait > limit),
+                (f"a look has gone on for {busy:.0f}s", busy > limit),
+                (f"the sweep has not ended for {swept:.0f}s", swept > 3 * self.config.sweep_seconds + limit),
+            )
+            if bad
+        ]
+        return not why, {"healthy": not why, "why": why, "pending": self.dirty.pending(), "oldest_wait": round(wait, 1),
+                         "longest_busy": round(busy, 1), "last_sweep_age": round(swept, 1)}  # fmt: skip
+
+    def metrics(self) -> str:
+        """The numbers of the service in the text format Prometheus reads."""
+        ok, state = self.health()
+        lines = [
+            "# TYPE autopilot_healthy gauge", f"autopilot_healthy {int(ok)}",
+            "# TYPE autopilot_pending gauge", f"autopilot_pending {state['pending']}",
+            "# TYPE autopilot_oldest_wait_seconds gauge", f"autopilot_oldest_wait_seconds {state['oldest_wait']}",
+            "# TYPE autopilot_longest_busy_seconds gauge", f"autopilot_longest_busy_seconds {state['longest_busy']}",
+            "# TYPE autopilot_last_sweep_age_seconds gauge",
+            f"autopilot_last_sweep_age_seconds {state['last_sweep_age']}",
+            "# TYPE autopilot_github_requests_total counter", f"autopilot_github_requests_total {self.meter.total()}",
+            "# TYPE autopilot_events_total counter",
+        ]  # fmt: skip
+        lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
+        left = [(o, self.meter.remaining(o)) for o in sorted({r.split("/")[0] for r in self.config.repos})]
+        lines += ["# TYPE autopilot_rate_remaining gauge"]
+        lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
+        return "\n".join(lines) + "\n"
+
+    def _say(self, kind: str, **fields: Any) -> None:
+        self.events[kind] += 1
+        self._raw_say(kind, **fields)
 
     # --- deliveries -------------------------------------------------------------------------------------------------
 
@@ -502,6 +546,7 @@ class Service:
                 self._say("swept", repo=repo, open=len(pulls), marked=len(due), pending=self.dirty.pending())
             except GitHubError as exc:
                 self._say("error", key=["sweep", repo], error=str(exc))
+        self._swept = self._now()
 
 
 def handler_for(service: Service) -> type[BaseHTTPRequestHandler]:
@@ -521,7 +566,15 @@ def handler_for(service: Service) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
             if self.path == "/healthz":
-                self._answer(200, {"pending": service.dirty.pending()})
+                ok, state = service.health()
+                self._answer(200 if ok else 503, state)
+            elif self.path == "/metrics":
+                data = service.metrics().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             else:
                 self._answer(404)
 
@@ -548,6 +601,18 @@ def handler_for(service: Service) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def repeat(
+    stop: threading.Event, what: str, seconds: float, work: Callable[[], None], say: Callable[..., None]
+) -> None:
+    """Do ``work`` every ``seconds`` until ``stop``. A round that fails is reported and the next one still comes: a
+    sweep that raised once must not be a sweep that never happens again."""
+    while not stop.wait(seconds):
+        try:
+            work()
+        except Exception as exc:  # noqa: BLE001
+            say("error", key=[what], error=f"{type(exc).__name__}: {exc}")
+
+
 def serve(config_path: Path, token: str = "") -> int:
     """Run until SIGTERM. ``token`` (a person's token) replaces the app's tokens for a local trial: allowed only with
     ``dry_run``, since such a run must not write anything as that person."""
@@ -569,16 +634,14 @@ def serve(config_path: Path, token: str = "") -> int:
     start_workers(service.dirty, config.workers, service.handle, service.failed)
     stop = threading.Event()
 
-    def sweeping() -> None:
-        while not stop.wait(config.sweep_seconds):
-            service.sweep()
+    def forever(what: str, seconds: float, work: Callable[[], None]) -> Callable[[], None]:
+        return lambda: repeat(stop, what, seconds, work, log)
+
+    sweeping = forever("sweep", config.sweep_seconds, service.sweep)
 
     threading.Thread(target=sweeping, name="sweep", daemon=True).start()
 
-    def sweeping_queue() -> None:
-        while not stop.wait(config.queue_sweep_seconds):
-            service.sweep_queue()
-
+    sweeping_queue = forever("queue-sweep", config.queue_sweep_seconds, service.sweep_queue)
     threading.Thread(target=sweeping_queue, name="queue-sweep", daemon=True).start()
     if config.relay_url:
         secret = read_secret(config.webhook_secret_file)

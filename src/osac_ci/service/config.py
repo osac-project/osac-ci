@@ -95,6 +95,9 @@ class Config(_Strict):
     # when an entry is destroyed but not when one is created, so a new entry is found by this.
     queue_sweep_seconds: int = Field(default=60, ge=15)
     workers: int = Field(default=4, ge=1, le=32)
+    # The service says it is unhealthy (`/healthz` answers 503, so a supervisor restarts it) when a look has gone on, or
+    # a pull request has waited for one, this long: a look is seconds, so minutes means the workers are stuck.
+    stuck_seconds: int = Field(default=300, ge=30)
     history: HistoryConfig | None = None
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
