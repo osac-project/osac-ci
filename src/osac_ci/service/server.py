@@ -141,6 +141,16 @@ class Service:
             else None
         )
 
+    def preload_history(self) -> None:
+        """Read the history back at start and say how much there was: the proof that it outlived the last task."""
+        if self.history is None:
+            return
+        for repo in self.config.repos:
+            try:
+                self._say("history-loaded", repo=repo, records=self.history.load(repo))
+            except OSError as exc:
+                self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+
     def health(self) -> tuple[bool, dict[str, Any]]:
         """Whether the service is doing its work. It is not when a look has gone on, or a pull request has waited for
         one, longer than ``stuck_seconds`` (the workers are stuck), or the sweep has not ended for several rounds."""
@@ -669,6 +679,7 @@ def serve(config_path: Path, token: str = "") -> int:
     signal.signal(signal.SIGINT, shutdown)
     log("started", host=config.listen.host, port=config.listen.port, repos=sorted(config.repos), dry_run=config.dry_run,
         relay=bool(config.relay_url))  # fmt: skip
+    service.preload_history()
     service.sweep()  # a start is a restart: look at everything once
     if config.replay_hours and isinstance(clients, AppTokens):
         threading.Thread(

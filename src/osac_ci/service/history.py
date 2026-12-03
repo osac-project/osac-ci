@@ -124,15 +124,19 @@ class History:
 
     # --- what is remembered -----------------------------------------------------------------------------------------
 
-    def load(self, repo: str) -> None:
-        """Read back the newest files of a repository, once, so that a restart records nothing twice."""
+    def load(self, repo: str) -> int:
+        """Read back the newest files of a repository, once, so that a restart records nothing twice. Returns how many
+        records were read (0 when they were read before)."""
         with self._lock:
             if repo in self._loaded:
-                return
+                return 0
             self._loaded.add(repo)
+        read = 0
         for record in self._sink.recent(repo):
             self._remember(record)
+            read += 1
         self.index.prune(self._clock())
+        return read
 
     def _remember(self, record: Mapping[str, Any]) -> None:
         with self._lock:

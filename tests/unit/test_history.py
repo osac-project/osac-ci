@@ -353,3 +353,27 @@ def test_a_commit_that_was_never_a_queue_entry_leaves_no_state_but_one_that_left
     left = {"present": ("no", "not in the queue"), "ci": ("none", ""), "gate": ("pending", "not in the queue")}
     assert h.look(REPO, "entry", 4, SHA, left) == 2, "it was an entry: that it left (and its CI is gone) is recorded"
     assert h.look(REPO, "pr", 4, SHA, {"present": ("no", "")}) == 1, "the rule is for entries only"
+
+
+def test_the_history_is_read_back_at_start_and_the_count_is_said(tmp_path: Path) -> None:
+    first = World(extra=f"history: {{path: {tmp_path}}}\n")
+    first.service.preload_history()
+    assert [s["records"] for s in first.said if s["kind"] == "history-loaded"] == [0]
+    assert first.service.history is not None
+    first.service.history.look("o/r", "pr", 4, SHA, {"gate": ("passed", "")}, [job(1, "success")])
+    second = World(extra=f"history: {{path: {tmp_path}}}\n")
+    second.service.preload_history()
+    assert [s["records"] for s in second.said if s["kind"] == "history-loaded"] == [2]
+    World().service.preload_history()  # no history configured: nothing to read, nothing said
+
+
+def test_a_history_directory_that_cannot_be_read_is_said_at_start_and_does_not_stop_the_service(tmp_path: Path) -> None:
+    world = World(extra=f"history: {{path: {tmp_path}}}\n")
+    assert world.service.history is not None
+
+    def broken(_repo: str) -> int:
+        raise OSError("input/output error")
+
+    world.service.history.load = broken  # type: ignore[method-assign]
+    world.service.preload_history()
+    assert any(s["kind"] == "history-error" and "input/output error" in s["error"] for s in world.said)
