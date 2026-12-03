@@ -12,6 +12,8 @@ The client used here is the app's own (a signed token, not an installation's), a
 from __future__ import annotations
 
 import re
+import threading
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
@@ -73,6 +75,24 @@ def missed(client: GitHubClient, since: float) -> list[Mapping[str, Any]]:
         cursor = found.group(1)
     left = [item for guid, item in seen.items() if guid not in answered]
     return sorted(left, key=lambda i: _epoch(i.get("delivered_at")) or 0.0)
+
+
+def replay_in_passes(
+    stop: threading.Event,
+    client: Callable[[], GitHubClient],
+    hours: float,
+    delay: float,
+    say: Callable[..., None],
+    now: Callable[[], float] = time.time,
+    passes: int = 2,
+) -> None:
+    """Ask for the missed deliveries ``delay`` seconds after the start, and again ``2 * delay`` later. A task that has
+    just started is not yet routed to by the load balancer (its health check needs a minute): what is sent again at
+    once is refused again, and the second pass asks for those."""
+    for n in range(passes):
+        if stop.wait(delay if n == 0 else 2 * delay):
+            return
+        replay(client(), now() - hours * 3600, say)
 
 
 def replay(client: GitHubClient, since: float, say: Callable[..., None]) -> int:

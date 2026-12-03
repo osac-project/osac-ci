@@ -176,3 +176,39 @@ def test_a_request_that_fails_in_transit_is_said_and_the_others_are_still_asked_
     asked, said = run(hooks)
     assert asked == 2 and hooks.asked == [1, 3]
     assert ("replay-error", {"delivery": "g2", "error": "GitHub API error (HTTP 0): connection reset"}) in said
+
+
+def test_the_replay_waits_after_the_start_and_asks_again_later_for_what_was_refused() -> None:
+    import threading
+
+    stop = threading.Event()
+    waits: list[float] = []
+    asked: list[float] = []
+
+    class Stop:
+        """The event of the service: it records how long each wait was and never says stop."""
+
+        def wait(self, seconds: float) -> bool:
+            waits.append(seconds)
+            return False
+
+    def make() -> Hooks:
+        asked.append(len(asked))
+        return Hooks([item(1, 1, 503)])
+
+    said: list[tuple[Any, ...]] = []
+    replay.replay_in_passes(Stop(), make, 6, 75, lambda kind, **f: said.append((kind, f)), now=lambda: SINCE + 10)  # type: ignore[arg-type]
+    assert waits == [75, 150], "75 s after the start, then 150 s after that"
+    assert len(asked) == 2, "two passes, each with a new client"
+    assert said == [("replayed", {"found": 1, "asked": 1})] * 2, "the delivery 9 s old is inside the 6 hours asked for"
+    assert not stop.is_set()
+
+
+def test_a_service_that_stops_during_the_wait_asks_for_nothing() -> None:
+    class StopAtOnce:
+        def wait(self, seconds: float) -> bool:
+            return True
+
+    made: list[int] = []
+    replay.replay_in_passes(StopAtOnce(), lambda: made.append(1) or Hooks([]), 6, 75, lambda *a, **k: None)  # type: ignore[arg-type,return-value]
+    assert made == []

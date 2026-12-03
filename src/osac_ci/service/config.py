@@ -101,6 +101,9 @@ class Config(_Strict):
     # At start the service asks GitHub for the deliveries of the last ``replay_hours`` that failed (it was down), so
     # that nothing sent while it was away is lost. 0: not at all. GitHub keeps them for 3 days.
     replay_hours: int = Field(default=6, ge=0, le=72)
+    # How long after the start the replay waits: the load balancer sends nothing to a task before its health check has
+    # passed (about 30 s), so what GitHub sends again sooner is refused again.
+    replay_delay_seconds: int = Field(default=75, ge=0, le=600)
     # The service says it is unhealthy (`/healthz` answers 503, so a supervisor restarts it) when a look has gone on, or
     # a pull request has waited for one, this long: a look is seconds, so minutes means the workers are stuck.
     stuck_seconds: int = Field(default=300, ge=30)
