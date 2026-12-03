@@ -32,6 +32,10 @@ Parameters:
     Default: 1
     AllowedValues: [0, 1]
     Description: "One task. Two need a leader lease (so that only one acts), which is not built yet."
+  MetricsSourceCidr:
+    Type: String
+    Default: ""
+    Description: "A network that may read /metrics (Prometheus), such as 203.0.113.7/32. Empty: nobody can."
   Cpu:
     Type: String
     Default: "256"
@@ -40,6 +44,9 @@ Parameters:
     Type: String
     Default: "512"
     AllowedValues: ["512", "1024", "2048"]
+
+Conditions:
+  ServesMetrics: !Not [!Equals [!Ref MetricsSourceCidr, ""]]
 
 Resources:
   Logs:
@@ -161,6 +168,19 @@ Resources:
       Priority: 10
       Conditions:
         - {Field: path-pattern, Values: [/webhook]}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # /metrics holds counters, no secrets, but it is for the monitoring stack and nobody else: one network only.
+  MetricsRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: ServesMetrics
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 20
+      Conditions:
+        - {Field: path-pattern, Values: [/metrics]}
+        - {Field: source-ip, SourceIpConfig: {Values: [!Ref MetricsSourceCidr]}}
       Actions:
         - {Type: forward, TargetGroupArn: !Ref TargetGroup}
 
