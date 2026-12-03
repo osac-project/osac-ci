@@ -1,0 +1,40 @@
+# The Autopilot service on ECS Fargate
+
+`autopilot-ecs.yml` is one CloudFormation stack: an ECS cluster and a Fargate service (one task, 0.25 vCPU, 0.5 GB), an
+Application Load Balancer with a certificate from ACM, a Route53 name, and a log group. The load balancer forwards only
+`/webhook`; `/healthz` and `/metrics` are not reachable from the internet. ECS replaces a task whose health check fails
+(`/healthz` answers 503 when a look has gone on, or a pull request has waited for one, longer than `stuck_seconds`).
+
+The image is the same as on a host (`deploy/autopilot/Containerfile`); its `ecs-entrypoint.sh` writes the configuration and
+the two secrets from the environment into the task's scratch directory and removes them from the environment before the
+service starts. The task runs as a non-root user with a read-only root filesystem.
+
+## Before the stack
+
+```sh
+REGION=us-east-1
+# the two secrets: by file, so that no value is typed or printed
+aws secretsmanager create-secret --region $REGION --name osac-ci/autopilot/app-key --secret-string file://app-key.pem
+aws secretsmanager create-secret --region $REGION --name osac-ci/autopilot/webhook-secret --secret-string file://webhook-secret
+# the image
+aws ecr create-repository --region $REGION --repository-name osac-ci-autopilot --image-tag-mutability IMMUTABLE
+podman build -t "$REGISTRY/osac-ci-autopilot:$SHA" -f deploy/autopilot/Containerfile .
+aws ecr get-login-password --region $REGION | podman login --username AWS --password-stdin "$REGISTRY"
+podman push "$REGISTRY/osac-ci-autopilot:$SHA"
+```
+
+## The stack
+
+```sh
+aws cloudformation deploy --region $REGION --stack-name autopilot --template-file deploy/autopilot/aws/autopilot-ecs.yml \
+  --capabilities CAPABILITY_IAM --parameter-overrides ImageUri=... DomainName=... HostedZoneId=... VpcId=... \
+  SubnetIds=subnet-a,subnet-b AppKeySecretArn=... WebhookSecretArn=... ServiceConfig="$(cat config.yml)"
+```
+
+The configuration file names the secrets as `/tmp/autopilot/app-key.pem` and `/tmp/autopilot/webhook-secret`; put the
+history under `/tmp/history` (it is lost when the task is replaced until it has a shared store).
+
+One task (`DesiredCount` 0 or 1): two would both act on every pull request. Two tasks need a leader lease, which is not
+built yet; until then a failed task is replaced in about a minute.
+
+Delete the stack to remove everything but the secrets, the image and the log group's data.
