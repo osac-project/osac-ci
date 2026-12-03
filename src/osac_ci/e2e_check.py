@@ -478,14 +478,24 @@ def _age(created: object, now: float) -> float | None:
         return None
 
 
-def run_is_alive(client: GitHubClient, repo: str, run_id: int, now: Callable[[], float] = time.time) -> bool:
+def run_is_alive(
+    client: GitHubClient,
+    repo: str,
+    run_id: int,
+    now: Callable[[], float] = time.time,
+    queued_limit: float | None = QUEUED_TOO_LONG,
+) -> bool:
     """Whether a workflow run still goes and so will write its own answer. A run that has been queued for longer than
     ``QUEUED_TOO_LONG`` does not count: GitHub can leave a run in the queue for hours (and refuse to cancel it), and its
     claim on the E2E check would then hold the check for ever, with every suite that ends leaving it alone.
 
     The wait is measured from ``run_started_at``, which GitHub sets again when a run is run again (``created_at`` stays
     the first attempt's: a re-run of an old run would count as dead the moment it is queued). It is there while the run
-    is queued (read from the stuck run of osac #2819: queued, ``run_started_at`` set). Without it the run counts."""
+    is queued (read from the stuck run of osac #2819: queued, ``run_started_at`` set). Without it the run counts.
+
+    ``queued_limit`` is for the run that holds a claim on the check (the decision run, which waits for a runner for
+    seconds). A suite run waits for a runner of its suite for as long as the queue is long and is still going to
+    answer: its callers pass None, and a run that is queued counts however long it has waited."""
     response = client.request("GET", f"/repos/{check_repo(repo)}/actions/runs/{run_id}")
     if response.status == 404:
         return False
@@ -494,9 +504,9 @@ def run_is_alive(client: GitHubClient, repo: str, run_id: int, now: Callable[[],
     status = str(response.data.get("status"))
     if status == "completed":
         return False
-    if status in ("queued", "waiting", "pending"):
+    if queued_limit is not None and status in ("queued", "waiting", "pending"):
         age = _age(response.data.get("run_started_at"), now())
-        return age is None or age <= QUEUED_TOO_LONG
+        return age is None or age <= queued_limit
     return True
 
 
@@ -685,7 +695,7 @@ def _running_again(
         if line_state(latest, line) == "active"
         and (run := run_of_url(latest[line].url)) is not None
         and run != skip_run
-        and run_is_alive(client, repo, run)
+        and run_is_alive(client, repo, run, queued_limit=None)
     ]
 
 
