@@ -55,6 +55,14 @@ class Repo(_Strict):
         return value
 
 
+class HistoryConfig(_Strict):
+    """The history log (see history.py). Absent from the configuration: nothing is recorded."""
+
+    path: Path  # a directory the service may write: one folder per repository, one file per month
+    events: list[Literal["jobs", "states", "actions"]] = ["jobs", "states", "actions"]  # noqa: RUF012 - copied by pydantic
+    keep_months: int = Field(default=18, ge=1)  # older monthly files are deleted when the service starts
+
+
 class Config(_Strict):
     listen: Listen = Listen()
     webhook_secret_file: Path
@@ -84,6 +92,7 @@ class Config(_Strict):
     # when an entry is destroyed but not when one is created, so a new entry is found by this.
     queue_sweep_seconds: int = Field(default=60, ge=15)
     workers: int = Field(default=4, ge=1, le=32)
+    history: HistoryConfig | None = None
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
     # posts to the endpoint.

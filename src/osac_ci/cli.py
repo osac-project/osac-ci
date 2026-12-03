@@ -577,6 +577,17 @@ def _parser() -> argparse.ArgumentParser:
         help="read only, for a local trial: the environment variable of a person's token to use instead of the app",
     )
 
+    hist = sub.add_parser("history", help="read the Autopilot service's history log (a directory of JSONL files)")
+    hist.add_argument("--path", type=Path, required=True, help="the history directory of the service")
+    hist.add_argument("--repo", help="owner/name (default: every repository)")
+    hist.add_argument(
+        "--since", default="", help="only records from this UTC time on, such as 2026-12-01 or 2026-12-01T10:00"
+    )
+    hist.add_argument("--pr", type=int, help="only this pull request (show)")
+    hist.add_argument(
+        "what", choices=["summary", "show"], help="summary: counts and per-job failures; show: the records"
+    )
+
     aplan = sub.add_parser(
         "autopilot-plan",
         help="look at one pull request as the service would and print what it would do (reads only; uses GH_TOKEN)",
@@ -957,6 +968,18 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+
+    if args.command == "history":
+        from osac_ci.service.history import all_records, summary
+
+        records = [r for r in all_records(args.path, args.repo) if str(r.get("ts") or "") >= args.since]
+        if args.what == "summary":
+            print(json.dumps(summary(records), indent=2))
+        else:
+            for record in records:
+                if args.pr is None or record.get("pr") == args.pr:
+                    print(json.dumps(record, separators=(",", ":")))
+        return 0
 
     if args.command == "autopilot-plan":
         from osac_ci.service.config import Repo

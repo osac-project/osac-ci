@@ -31,6 +31,7 @@ from osac_ci.service.reconcile import (
     START_WINDOW,
     STARTED,
     CiState,
+    JobEnd,
     check_of,
     ci_runs,
     ci_state,
@@ -72,6 +73,7 @@ class EntryPlan:
     start: tuple[str, ...]
     checks: tuple[Check, ...]
     cancel: tuple[int, ...]  # runs of the entry to stop: it failed, or it left the queue
+    ended: tuple[JobEnd, ...] = ()  # the jobs of the entry's CI run and E2E run that have ended, for the history
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -174,7 +176,10 @@ def reconcile_entry(
         cancel = ((run.id,) if run and run.status != "completed" else ()) + _live_ci_runs(
             client, repo, sha, settings.ci_workflow
         )
-    return EntryPlan(repo, sha, entry.number, True, ci, e2e, e2e_why, gate_state, gate_why, start, checks, cancel)
+    ended = ci.ended + (run.ended if run else ())
+    return EntryPlan(
+        repo, sha, entry.number, True, ci, e2e, e2e_why, gate_state, gate_why, start, checks, cancel, ended
+    )
 
 
 def apply_entry(client: GitHubClient, plan: EntryPlan, settings: Repo, app_id: str, branch: str) -> tuple[str, ...]:

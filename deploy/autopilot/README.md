@@ -38,3 +38,14 @@ prints the table). What does it, all of it settings of the configuration:
   changed.
 - `budget_reserve` and `budget_floor`: below the reserve only events and queue entries are looked at; below the floor
   nothing is, until GitHub gives the budget back (it names the time in every answer).
+
+## History
+
+`history: {path: /data/history}` records what the service saw and did, as one JSON line each, in
+`<path>/<owner>__<repo>/<YYYY-MM>.jsonl` (the quadlet mounts `~/history` there). It is a record only: nothing reads it to
+decide. GitHub keeps pull requests, reviews, comments and runs, so none of that is copied. What is recorded: each job that
+ended (once: key = job id and attempt; with its duration and the first failed step), each change of the CI, E2E and gate
+state of a pull request or merge queue entry with the reason, and each action the service took (a run started or
+cancelled, a check written) with why. `jq` reads it; `osac-ci history --path DIR summary|show [--repo R] [--pr N]
+[--since T]` summarises it. A failure to write it is logged (`history-error`) and never stops a look. Old months are
+deleted at start (`keep_months`, 18). Expect about 5 MB a day on a repository the size of osac.

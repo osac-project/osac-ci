@@ -1,0 +1,274 @@
+"""The history of what the service saw and did: an append-only log, one JSON object per line.
+
+GitHub keeps the facts of a pull request (reviews, comments, pushes, the runs and their logs), so none of that is
+copied.
+What it does not keep in one place, or for long, or across pull requests, is what the CI of a pull request did over
+time: when each job ended and how, which step failed, how the gate moved and why, what the service started, wrote or
+stopped. Those are the records, and the flake verdicts of a later step read them across pull requests.
+
+The log is never read to decide anything now. It is written after a look, and a failure to write it is reported and does
+not stop the look: the pull request does not depend on it. Records are idempotent: a job that has ended is recorded once
+(its key is the job id and its attempt), and a state is recorded when it changes, so a look repeated, a restart or a
+second delivery add nothing. The keys and last states are read back from the newest files when the service starts.
+
+Layout: ``<path>/<owner>__<repo>/<YYYY-MM>.jsonl``, one file per repository and month, readable with ``jq``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from osac_ci.github.api import check_repo
+
+VERSION = 1
+KINDS = ("jobs", "states", "actions")
+KEPT = 200_000  # keys and last states remembered, oldest forgotten (a forgotten one is recorded once more at most)
+RELOAD_FILES = 2  # the newest files of a repository read back at the first record after a start
+_MONTH = re.compile(r"(?P<year>[0-9]{4})-(?P<month>[0-9]{2})\.jsonl")
+
+
+class Sink(Protocol):
+    def append(self, repo: str, when: float, lines: Sequence[str]) -> None: ...
+
+    def recent(self, repo: str) -> Iterator[Mapping[str, Any]]: ...
+
+
+def stamp(when: float) -> str:
+    return datetime.fromtimestamp(when, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class FileSink:
+    """Monthly files per repository under ``root``. Appends are one write per batch, so a record is never split."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._lock = threading.Lock()
+
+    def directory(self, repo: str) -> Path:
+        return self._root / check_repo(repo).replace("/", "__")
+
+    def append(self, repo: str, when: float, lines: Sequence[str]) -> None:
+        if not lines:
+            return
+        folder = self.directory(repo)
+        with self._lock:
+            folder.mkdir(parents=True, exist_ok=True)
+            with (folder / f"{datetime.fromtimestamp(when, UTC):%Y-%m}.jsonl").open("a", encoding="utf-8") as out:
+                out.write("".join(line + "\n" for line in lines))
+
+    def files(self, repo: str) -> list[Path]:
+        folder = self.directory(repo)
+        found = sorted(p for p in folder.glob("*.jsonl") if _MONTH.fullmatch(p.name)) if folder.is_dir() else []
+        return found
+
+    def recent(self, repo: str) -> Iterator[Mapping[str, Any]]:
+        for path in self.files(repo)[-RELOAD_FILES:]:
+            yield from read_records(path)
+
+    def prune(self, keep_months: int, now: float) -> list[Path]:
+        """Delete the monthly files older than ``keep_months`` (the month of ``now`` counts as the first)."""
+        today = datetime.fromtimestamp(now, UTC)
+        limit = today.year * 12 + today.month - keep_months
+        removed: list[Path] = []
+        for folder in sorted(p for p in self._root.glob("*__*") if p.is_dir()):
+            for path in folder.glob("*.jsonl"):
+                found = _MONTH.fullmatch(path.name)
+                if found and int(found["year"]) * 12 + int(found["month"]) <= limit:
+                    path.unlink()
+                    removed.append(path)
+        return removed
+
+
+def read_records(path: Path) -> Iterator[Mapping[str, Any]]:
+    """The records of one file. A line that is not a record (a write cut short by a crash) is skipped."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("v") == VERSION:
+            yield record
+
+
+def _line(record: Mapping[str, Any]) -> str:
+    return json.dumps(record, separators=(",", ":"), sort_keys=False, ensure_ascii=False)
+
+
+class History:
+    def __init__(
+        self,
+        sink: Sink,
+        kinds: Iterable[str] = KINDS,
+        clock: Callable[[], float] = time.time,
+        say: Callable[..., None] = lambda *a, **k: None,
+    ) -> None:
+        self._sink, self._kinds, self._clock, self._say = sink, frozenset(kinds), clock, say
+        self._lock = threading.Lock()
+        self._keys: OrderedDict[str, None] = OrderedDict()
+        self._last: OrderedDict[str, str] = OrderedDict()
+        self._loaded: set[str] = set()
+
+    # --- what is remembered -----------------------------------------------------------------------------------------
+
+    def _load(self, repo: str) -> None:
+        """Read back the newest files of a repository, once, so that a restart records nothing twice."""
+        with self._lock:
+            if repo in self._loaded:
+                return
+            self._loaded.add(repo)
+        for record in self._sink.recent(repo):
+            self._remember(record)
+
+    def _remember(self, record: Mapping[str, Any]) -> None:
+        with self._lock:
+            if record.get("kind") == "job":
+                self._keys[str(record.get("key"))] = None
+            elif record.get("kind") == "state":
+                data = record.get("data")
+                if isinstance(data, Mapping):
+                    self._last[str(record.get("key"))] = str(data.get("to"))
+            for held in (self._keys, self._last):
+                while len(held) > KEPT:
+                    held.popitem(last=False)
+
+    # --- records ----------------------------------------------------------------------------------------------------
+
+    def _record(
+        self, repo: str, kind: str, key: str, pr: int | None, sha: str, data: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return {"v": VERSION, "ts": stamp(self._clock()), "repo": repo, "pr": pr, "sha": sha, "kind": kind, "key": key,
+                "data": dict(data)}  # fmt: skip
+
+    def _write(self, repo: str, records: list[dict[str, Any]]) -> int:
+        if not records:
+            return 0
+        try:
+            self._sink.append(repo, self._clock(), [_line(r) for r in records])
+        except OSError as exc:  # the history is a record, not a dependency: say it and go on
+            self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+            return 0
+        for record in records:
+            self._remember(record)
+        return len(records)
+
+    def look(
+        self,
+        repo: str,
+        scope: str,
+        pr: int | None,
+        sha: str,
+        states: Mapping[str, tuple[str, str]],
+        ended: Iterable[Any] = (),
+        done: Sequence[str] = (),
+        reasons: Mapping[str, str] | None = None,
+    ) -> int:
+        """Record what one look saw and did: the jobs that ended (once each), the states that changed, and the actions
+        it took. ``states`` is field -> (value, why); ``scope`` is ``pr`` or ``entry``; ``reasons`` gives the why of an
+        action by its first word. Returns how many records were written."""
+        self._load(repo)
+        records: list[dict[str, Any]] = []
+        if "jobs" in self._kinds:
+            for job in ended:
+                key = f"job:{job.id}:{job.attempt}"
+                with self._lock:
+                    if key in self._keys:
+                        continue
+                    self._keys[key] = None
+                started, finished = _epoch(job.started_at), _epoch(job.completed_at)
+                records.append(
+                    self._record(
+                        repo,
+                        "job",
+                        key,
+                        pr,
+                        sha,
+                        {
+                            "scope": scope,
+                            "name": job.name,
+                            "run": job.run_id,
+                            "job": job.id,
+                            "attempt": job.attempt,
+                            "conclusion": job.conclusion,
+                            "started": job.started_at,
+                            "ended": job.completed_at,
+                            "seconds": round(finished - started)
+                            if started is not None and finished is not None
+                            else None,
+                            "failed_step": job.failed_step,
+                        },
+                    )  # fmt: skip
+                )
+        if "states" in self._kinds:
+            for field, (value, why) in states.items():
+                key = f"state:{scope}:{pr}:{sha}:{field}"
+                with self._lock:
+                    before = self._last.get(key)
+                if before == value:
+                    continue
+                change = {"scope": scope, "field": field, "from": before, "to": value, "why": why}
+                records.append(self._record(repo, "state", key, pr, sha, change))
+        if "actions" in self._kinds:
+            for what in done:
+                first = what.split(" ", 1)[0]
+                did = {"scope": scope, "what": what, "why": (reasons or {}).get(first, "")}
+                records.append(self._record(repo, "action", f"action:{scope}:{pr}:{sha}", pr, sha, did))
+        return self._write(repo, records)
+
+
+def _epoch(value: str) -> float | None:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+# --- reading it back --------------------------------------------------------------------------------------------------
+
+
+def all_records(root: Path, repo: str | None = None) -> Iterator[Mapping[str, Any]]:
+    sink = FileSink(root)
+    repos = [repo] if repo else sorted(p.name.replace("__", "/", 1) for p in root.glob("*__*") if p.is_dir())
+    for name in repos:
+        for path in sink.files(name):
+            yield from read_records(path)
+
+
+def summary(records: Iterable[Mapping[str, Any]], since: str = "") -> dict[str, Any]:
+    """Counts by kind, and for each job its runs, failures and middle duration: the first read of the history, and what
+    the flake verdicts will build on."""
+    kinds: dict[str, int] = {}
+    jobs: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if since and str(record.get("ts") or "") < since:
+            continue
+        kind = str(record.get("kind"))
+        kinds[kind] = kinds.get(kind, 0) + 1
+        data = record.get("data")
+        if kind != "job" or not isinstance(data, Mapping):
+            continue
+        row = jobs.setdefault(str(data.get("name")), {"runs": 0, "failed": 0, "seconds": []})
+        row["runs"] += 1
+        row["failed"] += 1 if data.get("conclusion") not in ("success", "skipped") else 0
+        if isinstance(data.get("seconds"), int):
+            row["seconds"].append(data["seconds"])
+    table = {
+        name: {
+            "runs": row["runs"],
+            "failed": row["failed"],
+            "median_seconds": sorted(row["seconds"])[len(row["seconds"]) // 2] if row["seconds"] else None,
+        }
+        for name, row in sorted(jobs.items())
+    }
+    return {"records": kinds, "jobs": table}

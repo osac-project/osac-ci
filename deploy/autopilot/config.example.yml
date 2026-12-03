@@ -8,3 +8,4 @@ repos:
 sweep_seconds: 300
 workers: 2
 dry_run: true  # P1: it logs what it would do and writes nothing
+history: {path: /data/history, keep_months: 18}  # the history log: one JSONL file per repository and month

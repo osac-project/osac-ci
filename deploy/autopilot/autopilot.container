@@ -11,6 +11,7 @@ Image=localhost/osac-autopilot:poc
 ContainerName=osac-autopilot
 Volume=%h/service/config.yml:/config/config.yml:ro,Z
 Volume=%h/secrets:/secrets:ro,Z
+Volume=%h/history:/data/history:rw,Z
 PublishPort=127.0.0.1:18086:8086
 ReadOnly=true
 Tmpfs=/tmp

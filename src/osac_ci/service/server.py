@@ -12,7 +12,7 @@ import signal
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +24,7 @@ from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
+from osac_ci.service.history import FileSink, History
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import Policies, apply, reconcile
@@ -124,6 +125,11 @@ class Service:
         self._sha_prs: OrderedDict[tuple[str, str], tuple[int, ...]] = OrderedDict()
         self._branches: dict[str, tuple[str, float]] = {}
         self._booted = (clock or time.time)()
+        self.history: History | None = (
+            History(FileSink(config.history.path), config.history.events, clock or time.time, say)
+            if config.history
+            else None
+        )
 
     # --- deliveries -------------------------------------------------------------------------------------------------
 
@@ -278,11 +284,45 @@ class Service:
             self._looked[(repo, int(which))] = Looked(started, plan.head_sha, settled(plan))
         if self.config.dry_run:
             self._say("plan", dry_run=True, **plan.as_dict())
+            self._remember_look(repo, plan, ())
             return
         writer = Allowed(client)
         branch = self.default_branch(repo) if plan.start else ""
         done = self._apply(writer, plan, settings, self.config.app.id, branch)
         self._say("applied", **plan.as_dict(), done=list(done))
+        self._remember_look(repo, plan, done)
+
+    def _remember_look(self, repo: str, plan: Any, done: Sequence[str]) -> None:
+        """The history of one look at a pull request (see history.py). It never stops the look."""
+        if self.history is None:
+            return
+        ci_why = f"failed: {', '.join(plan.ci.failed)}" if plan.ci.failed else ""
+        states = {"ci": (plan.ci.state, ci_why), "e2e": (plan.e2e, plan.e2e_why), "gate": (plan.gate, plan.gate_why)}
+        reasons = {"started": f"the E2E decision was {plan.decision}", "created": plan.gate_why,
+                   "updated": plan.gate_why, "cancelled": "a newer commit made the run stale"}  # fmt: skip
+        try:
+            self.history.look(repo, "pr", plan.number, plan.head_sha, states, getattr(plan, "ended", ()), done, reasons)
+        except Exception as exc:  # noqa: BLE001 - the history is a record: its failure must not stop the look
+            self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+
+    def _remember_entry(self, repo: str, plan: Any, done: Sequence[str]) -> None:
+        if self.history is None:
+            return
+        states = {
+            "present": ("yes" if plan.present else "no", plan.gate_why),
+            "ci": (plan.ci.state, ""),
+            "e2e": (plan.e2e, plan.e2e_why),
+            "gate": (plan.gate, plan.gate_why),
+        }
+        why = "the entry failed" if plan.gate == "failed" else "the entry left the queue"
+        reasons = {"started": "the entry needs suites", "created": plan.gate_why, "updated": plan.gate_why,
+                   "cancelled": why}  # fmt: skip
+        try:
+            self.history.look(
+                repo, "entry", plan.number or None, plan.sha, states, getattr(plan, "ended", ()), done, reasons
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
 
     def default_branch(self, repo: str) -> str:
         with self._lock:
@@ -307,6 +347,7 @@ class Service:
         done = self._apply_entry(Allowed(client), plan, settings, self.config.app.id, branch)
         if done or plan.present:
             self._say("entry-applied", **plan.as_dict(), done=list(done))
+        self._remember_entry(repo, plan, done)
 
     def failed(self, key: Key, exc: Exception) -> None:
         self._say("error", key=list(key), error=f"{type(exc).__name__}: {exc}")
@@ -425,6 +466,9 @@ def serve(config_path: Path, token: str = "") -> int:
     config = load_config(config_path)
     if token and not config.dry_run:
         raise ConfigError("a person's token is only for a dry run: the service acts as the app")
+    if config.history:
+        for path in FileSink(config.history.path).prune(config.history.keep_months, time.time()):
+            log("history-pruned", file=str(path))
     cache = EtagCache()
     clients: Clients = (
         FixedToken(token)

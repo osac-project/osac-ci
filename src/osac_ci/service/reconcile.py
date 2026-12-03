@@ -41,6 +41,49 @@ VERIFY_JOB = "verify"  # the job of the E2E run that checks the approval itself 
 
 
 @dataclass(frozen=True)
+class JobEnd:
+    """A job that has ended, as the history records it: GitHub keeps it too, but not across pull requests and not for
+    long, and the flake verdicts need the same job over many of them."""
+
+    id: int
+    name: str
+    run_id: int
+    attempt: int
+    conclusion: str
+    started_at: str
+    completed_at: str
+    failed_step: str = ""  # the first step that did not succeed ("" when the job does not list its steps)
+
+
+def ended_jobs(jobs: Sequence[Mapping[str, Any]], run_id: int, skip: str = "") -> tuple[JobEnd, ...]:
+    """The jobs of a run that have ended: the ones the run lists, or the check runs of GitHub Actions (no steps)."""
+    found: list[JobEnd] = []
+    for job in jobs:
+        name, job_id = str(job.get("name") or ""), job.get("id")
+        if job.get("status") != "completed" or name == skip or not isinstance(job_id, int):
+            continue
+        listed = job.get("steps")
+        steps: list[Any] = listed if isinstance(listed, list) else []
+        step = next(
+            (str(s.get("name") or "") for s in steps if isinstance(s, Mapping) and s.get("conclusion") in FAILED), ""
+        )
+        attempt = job.get("run_attempt")
+        found.append(
+            JobEnd(
+                job_id,
+                name,
+                run_id,
+                attempt if isinstance(attempt, int) else 1,
+                str(job.get("conclusion") or ""),
+                str(job.get("started_at") or ""),
+                str(job.get("completed_at") or ""),
+                step,
+            )  # fmt: skip
+        )
+    return tuple(sorted(found, key=lambda j: j.id))
+
+
+@dataclass(frozen=True)
 class CiState:
     """The jobs of the newest CI run of the commit: ``state`` is none (no run), running, failed or passed."""
 
@@ -49,6 +92,7 @@ class CiState:
     passed: int = 0
     failed: tuple[str, ...] = ()
     running: tuple[str, ...] = ()
+    ended: tuple[JobEnd, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,6 +112,7 @@ class Plan:
     actions: tuple[str, ...]  # what the service would write or start, in words
     checks: tuple[Check, ...] = ()  # the check runs that should be on the head commit
     cancel: tuple[int, ...] = ()  # E2E runs of older commits of this pull request that still go: a push made them stale
+    ended: tuple[JobEnd, ...] = ()  # the jobs of the CI run and of the E2E run that have ended, for the history
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -157,7 +202,10 @@ def ci_state(client: GitHubClient, repo: str, sha: str, workflow: str, sum_job: 
     state = "failed" if failed else "running" if running else "passed"
     if run.get("status") != "completed" and state == "passed":
         state = "running"  # the run has jobs still to come (a matrix or a later stage not created yet)
-    return CiState(state, int(run["id"]), passed, tuple(sorted(failed)), tuple(sorted(running)))
+    return CiState(
+        state, int(run["id"]), passed, tuple(sorted(failed)), tuple(sorted(running)),
+        ended_jobs(jobs, int(run["id"]), sum_job),
+    )  # fmt: skip
 
 
 _E2E_STATE = {
@@ -233,6 +281,7 @@ class E2eRun:
     conclusion: str
     url: str
     jobs: Mapping[str, tuple[str, str, str]]  # name -> (status, conclusion, link of the job)
+    ended: tuple[JobEnd, ...] = ()
 
 
 def e2e_run(
@@ -288,7 +337,7 @@ def _run_from_checks(client: GitHubClient, repo: str, workflow: str, named: Call
             for c in by_run[run_id]
         }
         return E2eRun(run_id, str(run.get("status") or ""), str(run.get("conclusion") or ""),
-                      str(run.get("html_url") or ""), jobs)  # fmt: skip
+                      str(run.get("html_url") or ""), jobs, ended_jobs(by_run[run_id], run_id))  # fmt: skip
     return None
 
 
@@ -315,8 +364,10 @@ def find_run(
     newest_first = sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]
     first: E2eRun | None = None
     for run in newest_first:
-        listed = paginate(
-            client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
+        listed = list(
+            paginate(
+                client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
+            )
         )
         jobs = {
             str(j.get("name") or ""): (
@@ -327,7 +378,7 @@ def find_run(
             for j in listed
         }
         found = E2eRun(int(run["id"]), str(run.get("status") or ""), str(run.get("conclusion") or ""),
-                       str(run.get("html_url") or ""), jobs)  # fmt: skip
+                       str(run.get("html_url") or ""), jobs, ended_jobs(listed, int(run["id"])))  # fmt: skip
         if not required or covers(found, required):
             return found
         first = first or found
@@ -451,7 +502,7 @@ def reconcile(
               check_of(GATE, gate_state, gate_why), *jira_checks, *line_checks)  # fmt: skip
     stale = stale_runs(client, repo, number, sha, settings.e2e_workflow)
     return Plan(repo, number, sha, True, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why, decision.action.value,
-                start, actions_of(checks, start), checks, stale)  # fmt: skip
+                start, actions_of(checks, start), checks, stale, ci.ended + (run.ended if run else ()))  # fmt: skip
 
 
 STALE_RUN = re.compile(r"Autopilot E2E · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")

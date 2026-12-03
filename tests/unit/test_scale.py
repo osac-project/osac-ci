@@ -223,14 +223,14 @@ class NoPolicies:
 
 
 class World:
-    def __init__(self, debounce: float = 0) -> None:
+    def __init__(self, debounce: float = 0, extra: str = "") -> None:
         self.clock = Clock()
         self.gh = Gh(self.clock)
         self.said: list[dict[str, Any]] = []
         self.looks: list[int] = []
         self.states: dict[int, tuple[str, str]] = {}  # number -> (ci, e2e) the fake look reports
         self.service = server.Service(
-            parse_config(CONFIG.replace("\ndebounce_seconds: 0\n", f"\ndebounce_seconds: {debounce}\n")),
+            parse_config(CONFIG.replace("\ndebounce_seconds: 0\n", f"\ndebounce_seconds: {debounce}\n") + extra),
             SECRET,
             self.gh,  # type: ignore[arg-type]
             policies=NoPolicies(),  # type: ignore[arg-type]
