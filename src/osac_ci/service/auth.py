@@ -105,3 +105,7 @@ class AppTokens:
 
     def client_for(self, repo: str) -> GitHubClient:
         return self._http(self.token_for(repo))
+
+    def as_app(self) -> GitHubClient:
+        """A client that acts as the app itself (a signed token, good for a few minutes), not as an installation."""
+        return self._http(app_jwt(self._app_id, self._key, self._now(), self._sign))

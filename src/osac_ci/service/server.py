@@ -29,6 +29,7 @@ from osac_ci.service.history import FileSink, History
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import GATE, Policies, apply, reconcile
+from osac_ci.service.replay import AppOnly, replay
 from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
 from osac_ci.service.writer import Allowed, comment_body, put_comment
@@ -664,6 +665,12 @@ def serve(config_path: Path, token: str = "") -> int:
     log("started", host=config.listen.host, port=config.listen.port, repos=sorted(config.repos), dry_run=config.dry_run,
         relay=bool(config.relay_url))  # fmt: skip
     service.sweep()  # a start is a restart: look at everything once
+    if config.replay_hours and isinstance(clients, AppTokens):
+        threading.Thread(
+            target=lambda: replay(AppOnly(clients.as_app()), time.time() - config.replay_hours * 3600, log),
+            name="replay",
+            daemon=True,
+        ).start()  # the server is about to listen: what GitHub sends again finds it
     httpd.serve_forever()
     log("stopped")
     return 0
