@@ -39,6 +39,9 @@ class Repo(_Strict):
     # The job of the CI workflow that adds the others up (today's `CI` job), if it has one: the service makes that sum
     # itself, so the job is not counted as one of the cheap jobs.
     ci_sum_job: str = "CI"
+    # One comment on each pull request with the panel of the `CI Autopilot` check, written once and changed in place (an
+    # edit notifies no one). Needs the app's `issues: write` permission. Off: the panel is only in the check.
+    comment: bool = False
 
     @field_validator("policy")
     @classmethod

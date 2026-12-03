@@ -1,0 +1,215 @@
+"""The panel comment: one per pull request, made once and changed in place, and only ever the service's own."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+import pytest
+from test_scale import World, deliver, repo, sha_of
+
+from osac_ci.github.api import GitHubError, Response
+from osac_ci.service.writer import COMMENT_MARKER, Allowed, comment_body, put_comment
+
+pytestmark = pytest.mark.unit
+LOGIN = "ci-autopilot[bot]"
+BODY = comment_body("### CI Autopilot: Passed\n\nok")
+
+
+class Comments:
+    """The comments of one pull request, as GitHub keeps them."""
+
+    def __init__(self, existing: list[dict[str, Any]] | None = None) -> None:
+        self.items = list(existing or [])
+        self.calls: list[str] = []
+        self.fail_post = False
+        self.gone: set[int] = set()
+        self.next_id = 100
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        self.calls.append(f"{method} {path}")
+        if method == "GET" and path == "/repos/o/r/issues/7/comments":
+            return Response(200, self.items if (params or {}).get("page", "1") == "1" else [], {})
+        if method == "POST" and path == "/repos/o/r/issues/7/comments":
+            if self.fail_post:
+                return Response(403, {"message": "Resource not accessible by integration"}, {})
+            self.next_id += 1
+            made = {"id": self.next_id, "user": {"login": LOGIN}, "body": body["body"]}
+            self.items.append(made)
+            return Response(201, made, {})
+        found = re.fullmatch(r"/repos/o/r/issues/comments/(\d+)", path)
+        if method == "PATCH" and found:
+            comment = next((c for c in self.items if c["id"] == int(found[1])), None)
+            if comment is None or comment["id"] in self.gone:
+                return Response(404, {}, {})
+            comment["body"] = body["body"]
+            return Response(200, comment, {})
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+def person(i: int, body: str, login: str = "dev") -> dict[str, Any]:
+    return {"id": i, "user": {"login": login}, "body": body}
+
+
+def test_the_first_look_makes_the_comment_with_the_marker_on_its_first_line() -> None:
+    api = Comments([person(1, "LGTM")])
+    how, now = put_comment(api, "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+    assert how == "created" and now == (101, BODY)
+    assert api.items[-1]["body"].splitlines()[0] == COMMENT_MARKER
+
+
+def test_what_was_written_last_is_not_written_again_and_costs_no_request() -> None:
+    api = Comments()
+    how, known = put_comment(api, "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+    api.calls.clear()
+    assert put_comment(api, "o/r", 7, BODY, LOGIN, known) == ("kept", known)  # type: ignore[arg-type]
+    assert api.calls == []
+
+
+def test_a_changed_panel_is_one_edit_of_the_comment_it_knows() -> None:
+    api = Comments()
+    _, known = put_comment(api, "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+    api.calls.clear()
+    newer = comment_body("### CI Autopilot: Failed")
+    how, now = put_comment(api, "o/r", 7, newer, LOGIN, known)  # type: ignore[arg-type]
+    assert (how, now) == ("updated", (known[0], newer)) and api.calls == [
+        f"PATCH /repos/o/r/issues/comments/{known[0]}"
+    ]
+    assert len([c for c in api.items if c["user"]["login"] == LOGIN]) == 1, "changed in place, never a second one"
+
+
+def test_after_a_restart_the_comment_is_found_by_its_marker_and_author_and_kept_or_edited() -> None:
+    api = Comments([person(1, "hi"), person(2, BODY, LOGIN)])
+    assert put_comment(api, "o/r", 7, BODY, LOGIN, None) == ("kept", (2, BODY))  # type: ignore[arg-type]
+    assert not [c for c in api.calls if c.startswith(("POST", "PATCH"))]
+    how, now = put_comment(api, "o/r", 7, comment_body("changed"), LOGIN, None)  # type: ignore[arg-type]
+    assert how == "updated" and now[0] == 2 and api.items[1]["body"].endswith("changed")
+
+
+def test_a_comment_of_a_person_is_never_changed_even_one_that_copies_the_marker() -> None:
+    copied = person(1, f"{COMMENT_MARKER}\nI copied your marker", "mallory")
+    ours_without_marker = person(2, "a comment of the app that is no panel", LOGIN)
+    api = Comments([copied, ours_without_marker])
+    how, now = put_comment(api, "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+    assert how == "created" and now[0] == 101
+    assert copied["body"].endswith("I copied your marker") and ours_without_marker["body"].startswith("a comment of")
+    assert not [c for c in api.calls if c.startswith("PATCH")]
+
+
+def test_a_comment_that_was_deleted_is_made_again() -> None:
+    api = Comments()
+    _, known = put_comment(api, "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+    api.items.clear()  # a person deleted it
+    how, now = put_comment(api, "o/r", 7, comment_body("again"), LOGIN, known)  # type: ignore[arg-type]
+    assert how == "created" and now[0] != known[0] and len(api.items) == 1
+
+
+def test_a_refusal_is_an_error_and_not_a_guess() -> None:
+    api = Comments()
+    api.fail_post = True
+    with pytest.raises(GitHubError):
+        put_comment(api, "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+
+
+def test_line_endings_and_trailing_space_are_not_a_change() -> None:
+    api = Comments([person(2, BODY.replace("\n", "\r\n") + "\n", LOGIN)])
+    assert put_comment(api, "o/r", 7, BODY, LOGIN, None)[0] == "kept"  # type: ignore[arg-type]
+
+
+def test_the_comment_goes_through_the_allowlist_and_nothing_else_about_issues_does() -> None:
+    api = Comments()
+    put_comment(Allowed(api), "o/r", 7, BODY, LOGIN, None)  # type: ignore[arg-type]
+    assert api.calls == ["GET /repos/o/r/issues/7/comments", "POST /repos/o/r/issues/7/comments"]
+
+
+# in the service -----------------------------------------------------------------------------------------------------
+
+
+class Plan:
+    def __init__(self, text: str = "### CI Autopilot: Waiting") -> None:
+        self.number, self.head_sha, self.open, self.start, self.e2e = 4, sha_of(4), True, (), "pending"
+        self.ci = type("Ci", (), {"state": "passed", "failed": ()})()
+        self.e2e_why, self.gate, self.gate_why, self.decision, self.ended = "waiting", "pending", "waiting", "start", ()
+        self.comment = text
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"pr": self.number}
+
+
+def comment_world(comment: bool = True) -> tuple[World, Comments, list[Plan]]:
+    world = World(comment=comment)
+    api = Comments()
+    plans = [Plan()]
+    world.service._reconcile = lambda *a, **k: plans[0]
+    world.service._apply = lambda *a, **k: ()
+    world.service.config = world.service.config.model_copy(update={"dry_run": False})
+    inner = world.gh.request
+
+    def request(method: str, path: str, **kw: Any) -> Response:
+        if "/issues/" in path:
+            return api.request(method, path.replace("/issues/4/", "/issues/7/"), **kw)
+        return inner(method, path, **kw)  # type: ignore[arg-type]
+
+    world.gh.request = request  # type: ignore[method-assign]
+    return world, api, plans
+
+
+def test_a_repository_with_comment_on_gets_one_comment_that_follows_the_panel() -> None:
+    world, api, plans = comment_world()
+    world.service.handle(("pr", "o/r", 4))
+    assert [c["body"] for c in api.items] == [comment_body("### CI Autopilot: Waiting")]
+    api.calls.clear()
+    world.service.handle(("pr", "o/r", 4))
+    assert api.calls == [], "the same panel: no request at all"
+    plans[0] = Plan("### CI Autopilot: Passed")
+    world.service.handle(("pr", "o/r", 4))
+    assert [c["body"] for c in api.items] == [comment_body("### CI Autopilot: Passed")] and len(api.calls) == 1
+    applied = [s for s in world.said if s["kind"] == "applied"]
+    assert [s["done"] for s in applied] == [["created the panel comment"], [], ["updated the panel comment"]]
+
+
+def test_a_repository_without_the_setting_gets_no_comment() -> None:
+    world, api, _ = comment_world(comment=False)
+    world.service.handle(("pr", "o/r", 4))
+    assert api.items == [] and api.calls == []
+
+
+def test_a_closed_pull_request_is_left_as_it_is() -> None:
+    world, api, plans = comment_world()
+    plans[0].open = False
+    world.service.handle(("pr", "o/r", 4))
+    assert api.calls == []
+
+
+def test_a_comment_that_cannot_be_written_is_said_and_does_not_stop_the_look() -> None:
+    world, api, _ = comment_world()
+    api.fail_post = True
+    world.service.handle(("pr", "o/r", 4))
+    assert any(s["kind"] == "comment-error" and s["pr"] == 4 for s in world.said)
+    assert any(s["kind"] == "applied" for s in world.said)
+    assert world.service._looked, "the look itself was recorded"
+
+
+def test_the_service_does_not_wake_itself_up_with_its_own_comment() -> None:
+    world, _, _ = comment_world()
+    own = {**repo(issue={"number": 4, "pull_request": {}}, comment={"body": BODY}), "action": "edited"}
+    assert deliver(world.service, "issue_comment", own, "c1") == 202
+    assert world.service.dirty.pending() == 0, "only a request such as /test means anything"
+
+
+def test_a_refusal_to_change_the_comment_it_knows_is_an_error_and_a_missing_one_is_made_again() -> None:
+    api = Comments([person(5, BODY, LOGIN)])
+    real = api.request
+
+    def refusing(method: str, path: str, **kw: Any) -> Response:
+        if method == "PATCH":
+            return Response(403, {"message": "Resource not accessible by integration"}, {})
+        return real(method, path, **kw)
+
+    api.request = refusing  # type: ignore[method-assign]
+    with pytest.raises(GitHubError):
+        put_comment(api, "o/r", 7, comment_body("newer"), LOGIN, (5, BODY))  # type: ignore[arg-type]
+    assert api.calls == [], "refused at the first edit: no looking for another comment to try"
+    with pytest.raises(GitHubError):
+        put_comment(api, "o/r", 7, comment_body("newer"), LOGIN, None)  # type: ignore[arg-type]

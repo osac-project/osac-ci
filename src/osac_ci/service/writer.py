@@ -26,6 +26,10 @@ WRITES = (
     ("POST", re.compile(rf"{_REPO}/actions/workflows/[A-Za-z0-9_.-]+\.ya?ml/dispatches")),
     ("POST", re.compile(rf"{_REPO}/actions/jobs/[0-9]+/rerun")),
     ("POST", re.compile(rf"{_REPO}/actions/runs/[0-9]+/cancel")),
+    # The panel comment (a repository's `comment: true`): written once and then changed in place. The allowlist cannot
+    # tell whose comment it is: ``put_comment`` only changes one that carries the marker and the app's own login.
+    ("POST", re.compile(rf"{_REPO}/issues/[0-9]+/comments")),
+    ("PATCH", re.compile(rf"{_REPO}/issues/comments/[0-9]+")),
 )
 
 
@@ -136,6 +140,58 @@ def put_check(client: GitHubClient, repo: str, sha: str, want: Check, have: Exis
     if answer.status not in (200, 201):
         raise GitHubError(answer.status, f"writing the check {want.name!r} failed")
     return done
+
+
+COMMENT_MARKER = "<!-- osac-ci-autopilot:panel -->"  # the first line of the comment: how the service finds its own
+
+
+def comment_body(panel: str) -> str:
+    return f"{COMMENT_MARKER}\n{panel}"
+
+
+def _same(a: str, b: str) -> bool:
+    return a.replace("\r\n", "\n").strip() == b.replace("\r\n", "\n").strip()
+
+
+def put_comment(
+    client: GitHubClient, repo: str, number: int, body: str, login: str, known: tuple[int, str] | None
+) -> tuple[str, tuple[int, str]]:
+    """The panel comment of a pull request, written once and changed in place. ``known`` is the (id, body) of the
+    comment as the service wrote it last, which saves looking for it. Only a comment that has the marker and was written
+    by ``login`` is ever changed: a person's comment, even one that copies the marker, is left alone.
+    Returns what was done (created, updated or kept) and the (id, body) now."""
+    repo = check_repo(repo)
+    if known is not None and _same(known[1], body):
+        return "kept", known
+    if known is not None:
+        answer = client.request("PATCH", f"/repos/{repo}/issues/comments/{known[0]}", body={"body": body})
+        if answer.status == 200:
+            return "updated", (known[0], body)
+        if answer.status != 404:
+            raise GitHubError(answer.status, "changing the panel comment failed")
+    found = next(
+        (
+            c
+            for c in paginate(client, f"/repos/{repo}/issues/{number}/comments")
+            if isinstance(c, Mapping)
+            and isinstance(c.get("id"), int)
+            and (c.get("user") or {}).get("login") == login
+            and str(c.get("body") or "").startswith(COMMENT_MARKER)
+        ),
+        None,
+    )
+    if found is not None:
+        if _same(str(found["body"]), body):
+            return "kept", (int(found["id"]), body)
+        answer = client.request("PATCH", f"/repos/{repo}/issues/comments/{int(found['id'])}", body={"body": body})
+        if answer.status != 200:
+            raise GitHubError(answer.status, "changing the panel comment failed")
+        return "updated", (int(found["id"]), body)
+    answer = client.request("POST", f"/repos/{repo}/issues/{number}/comments", body={"body": body})
+    data = answer.data if isinstance(answer.data, Mapping) else {}
+    if answer.status != 201 or not isinstance(data.get("id"), int):
+        raise GitHubError(answer.status, "writing the panel comment failed")
+    return "created", (int(data["id"]), body)
 
 
 def dispatch(client: GitHubClient, repo: str, workflow: str, branch: str, inputs: Mapping[str, str]) -> None:

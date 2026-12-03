@@ -49,3 +49,12 @@ state of a pull request or merge queue entry with the reason, and each action th
 cancelled, a check written) with why. `jq` reads it; `osac-ci history --path DIR summary|show [--repo R] [--pr N]
 [--since T]` summarises it. A failure to write it is logged (`history-error`) and never stops a look. Old months are
 deleted at start (`keep_months`, 18). Expect about 5 MB a day on a repository the size of osac.
+
+## The panel comment
+
+`comment: true` on a repository (`repos: {owner/name: {comment: true}}`) makes the service keep one comment on each open
+pull request with the same panel as the `CI Autopilot` check. It needs the app's `issues: write` permission. The comment
+starts with a hidden marker; the service finds it by that marker and its own login, writes it once and changes it in
+place (an edit notifies no one), and never touches anyone else's comment. Off by default: the panel is then only in the
+check. The service still cannot approve or merge: `issues: write` allows neither, and the allowlist in `writer.py`
+lists only creating the comment and changing it.

@@ -30,7 +30,7 @@ from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import Policies, apply, reconcile
 from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
-from osac_ci.service.writer import Allowed
+from osac_ci.service.writer import Allowed, comment_body, put_comment
 
 MAX_BODY = 25 * 1024 * 1024  # GitHub caps a delivery at 25 MB
 DELIVERIES_KEPT = 10_000  # how many delivery ids are remembered to drop a delivery sent twice
@@ -124,6 +124,7 @@ class Service:
         self._run_keys: OrderedDict[tuple[str, int], Key] = OrderedDict()
         self._sha_prs: OrderedDict[tuple[str, str], tuple[int, ...]] = OrderedDict()
         self._branches: dict[str, tuple[str, float]] = {}
+        self._comments: dict[tuple[str, int], tuple[int, str]] = {}  # the panel comment of a pull request: (id, text)
         self._booted = (clock or time.time)()
         self.history: History | None = (
             History(FileSink(config.history.path), config.history.events, clock or time.time, say)
@@ -289,8 +290,26 @@ class Service:
         writer = Allowed(client)
         branch = self.default_branch(repo) if plan.start else ""
         done = self._apply(writer, plan, settings, self.config.app.id, branch)
+        if settings.comment and plan.open:
+            done = (*done, *self._comment(writer, repo, plan))
         self._say("applied", **plan.as_dict(), done=list(done))
         self._remember_look(repo, plan, done)
+
+    def _comment(self, writer: Allowed, repo: str, plan: Any) -> tuple[str, ...]:
+        """The panel comment of the pull request: made once, then changed in place when the panel changes."""
+        key = (repo, plan.number)
+        with self._lock:
+            known = self._comments.get(key)
+        try:
+            how, now = put_comment(writer, repo, plan.number, comment_body(plan.comment), self.config.app.login, known)
+        except GitHubError as exc:  # the comment is a view: its failure must not stop the look
+            self._say("comment-error", repo=repo, pr=plan.number, error=str(exc))
+            return ()
+        with self._lock:
+            self._comments[key] = now
+            while len(self._comments) > LOOKUPS_KEPT:
+                self._comments.pop(next(iter(self._comments)))
+        return () if how == "kept" else (f"{how} the panel comment",)
 
     def _remember_look(self, repo: str, plan: Any, done: Sequence[str]) -> None:
         """The history of one look at a pull request (see history.py). It never stops the look."""

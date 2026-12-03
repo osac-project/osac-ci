@@ -898,8 +898,13 @@ def test_a_start_that_github_refuses_writes_no_check(policy: Any) -> None:
         ("POST", "/repos/o/r/actions/runs/9/cancel", True),
         ("PUT", "/repos/o/r/pulls/7/merge", False),
         ("POST", "/repos/o/r/pulls/7/reviews", False),
-        ("POST", "/repos/o/r/issues/7/comments", False),
+        ("POST", "/repos/o/r/issues/7/comments", True),
+        ("PATCH", "/repos/o/r/issues/comments/9", True),
+        ("DELETE", "/repos/o/r/issues/comments/9", False),
+        ("PATCH", "/repos/o/r/issues/7", False),
+        ("PUT", "/repos/o/r/issues/7/lock", False),
         ("POST", "/repos/o/r/issues/7/labels", False),
+        ("POST", "/repos/o/r/issues/7/assignees", False),
         ("PUT", "/repos/o/r/contents/README.md", False),
         ("DELETE", "/repos/o/r/actions/runs/9", False),
         ("POST", "/repos/o/r/check-runs/../pulls/7/merge", False),
@@ -1418,6 +1423,12 @@ def test_the_gate_carries_a_panel_of_what_it_is_made_of(policy: Any) -> None:
     assert "&nbsp;&nbsp;&nbsp;Alpha | Queued | Waiting for a runner |" in panel, "each suite under the E2E row"
     assert f"pull request #7, commit `{SHA[:12]}`" in panel
     assert "E2E run](" not in panel, "no run yet: no link"
+
+
+def test_the_comment_of_the_plan_is_the_panel_of_the_gate(policy: Any) -> None:
+    plan = look(Api(), policy)
+    assert plan.comment and plan.comment == panel_of(plan)
+    assert look(Api(), policy, state="closed").comment == "", "a closed pull request has none"
 
 
 def test_the_panel_has_the_jira_row_only_when_the_policy_has_a_jira_line() -> None:

@@ -114,6 +114,7 @@ class Plan:
     checks: tuple[Check, ...] = ()  # the check runs that should be on the head commit
     cancel: tuple[int, ...] = ()  # E2E runs of older commits of this pull request that still go: a push made them stale
     ended: tuple[JobEnd, ...] = ()  # the jobs of the CI run and of the E2E run that have ended, for the history
+    comment: str = ""  # the panel, for the comment of the pull request (the same text as the gate's summary)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -508,7 +509,8 @@ def reconcile(
               check_of(GATE, gate_state, gate_why, summary=panel), *jira_checks, *line_checks)  # fmt: skip
     stale = stale_runs(client, repo, number, sha, settings.e2e_workflow)
     return Plan(repo, number, sha, True, inputs.draft, ci, e2e, e2e_why, gate_state, gate_why, decision.action.value,
-                start, actions_of(checks, start), checks, stale, ci.ended + (run.ended if run else ()))  # fmt: skip
+                start, actions_of(checks, start), checks, stale, ci.ended + (run.ended if run else ()),
+                panel)  # fmt: skip
 
 
 STALE_RUN = re.compile(r"Autopilot E2E · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")
