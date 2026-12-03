@@ -4,11 +4,16 @@ Because ``reconcile`` reads the whole state each time, ten events about one pull
 event only marks the pull request dirty. A pull request is looked at by one worker at a time (two looks at once could
 both act on the same state), and one marked again while it is being looked at is looked at once more afterwards, so the
 last event is never lost.
+
+A key is not given out at once: it waits ``delay`` seconds after the first event that marked it, so that a burst of
+events (a pull request with six jobs sends about twenty) becomes one look. The wait is counted from the first event and
+is not extended by later ones, so a pull request that never stops sending events is still looked at every ``delay``.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Hashable
 from typing import Generic, TypeVar
 
@@ -16,42 +21,53 @@ K = TypeVar("K", bound=Hashable)
 
 
 class Dirty(Generic[K]):
-    """Keys waiting for a look, in the order they were first marked, each one held by at most one worker."""
+    """Keys waiting for a look, each one held by at most one worker, each one due ``delay`` seconds after it was first
+    marked."""
 
-    def __init__(self) -> None:
-        self._order: list[K] = []
+    def __init__(self, delay: float = 0.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self._delay, self._clock = delay, clock
+        self._due: dict[K, float] = {}  # in the order first marked
         self._busy: set[K] = set()
-        self._again: set[K] = set()
+        self._again: dict[K, float] = {}  # keys marked while a worker held them, and when they are due
         self._closed = False
         self._cond = threading.Condition()
 
-    def mark(self, key: K) -> None:
+    def mark(self, key: K, delay: float | None = None) -> None:
+        """Ask for a look. ``delay`` replaces the default wait for this mark (0: as soon as a worker is free); a key
+        that is already waiting keeps the earlier of its two times."""
         with self._cond:
-            if key in self._busy:
-                self._again.add(key)
-            elif key not in self._order:
-                self._order.append(key)
+            due = self._clock() + (self._delay if delay is None else delay)
+            waiting = self._again if key in self._busy else self._due
+            if key not in waiting or due < waiting[key]:
+                waiting[key] = due
                 self._cond.notify()
 
     def take(self, timeout: float | None = None) -> K | None:
-        """The first key no worker holds, now held by the caller until ``done``; None when closed or after
-        ``timeout``."""
+        """The first key that is due and no worker holds, now held by the caller until ``done``; None when closed or
+        after ``timeout``."""
         with self._cond:
+            deadline = None if timeout is None else self._clock() + timeout
             while not self._closed:
-                if self._order:
-                    key = self._order.pop(0)
-                    self._busy.add(key)
-                    return key
-                if not self._cond.wait(timeout):
+                now = self._clock()
+                ready = next((key for key, due in self._due.items() if due <= now), None)
+                if ready is not None:
+                    del self._due[ready]
+                    self._busy.add(ready)
+                    return ready
+                left = None if deadline is None else deadline - now
+                if left is not None and left <= 0:
                     return None
+                until_due = min(self._due.values()) - now if self._due else None
+                waits = [w for w in (left, until_due) if w is not None]
+                self._cond.wait(min(waits) if waits else None)
             return None
 
     def done(self, key: K) -> None:
         with self._cond:
             self._busy.discard(key)
             if key in self._again:
-                self._again.discard(key)
-                self._order.append(key)
+                due = self._again.pop(key)
+                self._due[key] = min(due, self._due.get(key, due))
                 self._cond.notify()
 
     def close(self) -> None:
@@ -60,8 +76,9 @@ class Dirty(Generic[K]):
             self._cond.notify_all()
 
     def pending(self) -> int:
+        """How many keys wait for a look (due or not)."""
         with self._cond:
-            return len(self._order)
+            return len(self._due)
 
 
 def run_worker(dirty: Dirty[K], handle: Callable[[K], None], on_error: Callable[[K, Exception], None]) -> None:

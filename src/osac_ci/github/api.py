@@ -142,23 +142,26 @@ class HttpClient:
         *,
         params: Mapping[str, str] | None = None,
         body: Any = None,
+        headers: Mapping[str, str] | None = None,
     ) -> Response:
+        """``headers`` are added to the request (a conditional ``If-None-Match``, for the service's cache)."""
         if not path.startswith("/") or path.startswith("//") or "://" in path:
             raise ValueError(f"path must be an absolute API path, got {path!r}")
         url = self._root + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
         data = json.dumps(body).encode() if body is not None else None
-        headers = {
+        sent = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "osac-ci",
         }
         if self._token:  # an anonymous client (public data only) sends no credential at all
-            headers["Authorization"] = f"Bearer {self._token}"
+            sent["Authorization"] = f"Bearer {self._token}"
         if data is not None:
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310 - https root only
+            sent["Content-Type"] = "application/json"
+        sent.update(headers or {})
+        request = urllib.request.Request(url, data=data, headers=sent, method=method)  # noqa: S310 - https root only
         # Only a read is tried again: a write that failed in transit may have been applied, and writing it twice is
         # worse than failing. A connection that drops once (RemoteDisconnected) must not end a run that follows a
         # suite for an hour.

@@ -10,17 +10,21 @@ from __future__ import annotations
 import json
 import signal
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from osac_ci.github.api import GitHubError, check_repo, get, paginate
+from osac_ci.github.api import GitHubError, HttpClient, check_repo, get, paginate
 from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
+from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
+from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import Policies, apply, reconcile
 from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
@@ -29,11 +33,42 @@ from osac_ci.service.writer import Allowed
 
 MAX_BODY = 25 * 1024 * 1024  # GitHub caps a delivery at 25 MB
 DELIVERIES_KEPT = 10_000  # how many delivery ids are remembered to drop a delivery sent twice
+LOOKUPS_KEPT = 5_000  # how many run and commit lookups are remembered (they never change, so one request is enough)
+BRANCH_KEPT = 600  # seconds a repository's default branch is remembered
+RECENT = 86_400  # a pull request changed within this many seconds is looked at first after a start
+SKEW = 5  # seconds of difference allowed between GitHub's clock and ours when comparing an update with a look
+PAUSE_MAX = 900  # the longest a look is put off because of the request budget
+JOB_EVENTS = ("workflow_job", "check_run", "check_suite")
 
 # A key of work: ("pr", repo, number) to look at a pull request, ("entry", repo, sha) to look at a merge queue entry,
 # ("sha", repo, sha) to find the pull requests of a commit first, or ("run", repo, run id) to find the pull request or
 # entry of a run by its name (a lookup is a request to GitHub, so it is done by a worker and not while GitHub waits).
 Key = tuple[str, str, int | str]
+
+
+@dataclass(frozen=True)
+class Looked:
+    """What the last look at a pull request was: when it started, at which commit, and whether the pull request had
+    nothing in flight at the end of it. It only saves requests: without it, every pull request is looked at."""
+
+    at: float
+    sha: str
+    settled: bool
+
+
+def settled(plan: Any) -> bool:
+    """Nothing is in flight for the pull request: it is closed, or its CI has an end and no E2E run goes or has just
+    been started. What it waits for next (an approval, a push) arrives as an event that changes the pull request."""
+    return (not plan.open) or (plan.ci.state in ("passed", "failed") and plan.e2e != "running" and not plan.start)
+
+
+def epoch(stamp: object) -> float | None:
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def log(kind: str, **fields: Any) -> None:
@@ -72,13 +107,23 @@ class Service:
         reconcile_entry_fn: Callable[..., Any] = reconcile_entry,
         apply_entry_fn: Callable[..., tuple[str, ...]] = apply_entry,
         say: Callable[..., None] = log,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        self.config, self._secret, self._clients = config, secret, clients
+        self.meter = Meter(clock or time.time)
+        self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
+        self._now = clock or time.time
         self._policies = policies or Policies()
         self._reconcile, self._apply, self._say = reconcile_fn, apply_fn, say
         self._reconcile_entry, self._apply_entry = reconcile_entry_fn, apply_entry_fn
-        self.dirty: Dirty[Key] = Dirty()
+        self.dirty: Dirty[Key] = Dirty(config.debounce_seconds, clock or time.monotonic)
         self.seen = Seen()
+        self._lock = threading.Lock()
+        self._urgent: set[Key] = set()  # keys an event or a queue entry asked for: the sweeps' own do not count
+        self._looked: dict[tuple[str, int], Looked] = {}
+        self._run_keys: OrderedDict[tuple[str, int], Key] = OrderedDict()
+        self._sha_prs: OrderedDict[tuple[str, str], tuple[int, ...]] = OrderedDict()
+        self._branches: dict[str, tuple[str, float]] = {}
+        self._booted = (clock or time.time)()
 
     # --- deliveries -------------------------------------------------------------------------------------------------
 
@@ -97,24 +142,64 @@ class Service:
             return 400
         if not isinstance(payload, Mapping):
             return 400
+        # A job that is queued or starts changes nothing the service decides on (what ends does), and a pull request
+        # with six jobs sends about twenty such events.
+        if self._not_worth_a_look(event, payload):
+            self._say("ignored", event=event, action=payload.get("action"), delivery=delivery)
+            return 202
         target = target_of(event, payload, self.config.app.login)
         if target is None or target.repo not in self.config.repos:
             self._say("ignored", event=event, action=payload.get("action"), delivery=delivery)
             return 202
-        self.mark(target)
+        self.mark(target, self.config.job_debounce_seconds if event in JOB_EVENTS else None)
         self._say("queued", event=event, action=payload.get("action"), delivery=delivery, repo=target.repo,
                   prs=list(target.numbers), sha=target.head_sha[:12])  # fmt: skip
         return 202
 
-    def mark(self, target: Target) -> None:
+    def _not_worth_a_look(self, event: str, payload: Mapping[str, Any]) -> bool:
+        """A job or check that starts (or, for a plain CI run, a job that succeeds) decides nothing: what follows from
+        it is decided when the job fails or the run ends, and each of those has an event of its own."""
+        mode = self.config.job_events
+        if mode == "all" or event not in JOB_EVENTS:
+            return False
+        if payload.get("action") != "completed":
+            return True
+        job = payload.get("workflow_job")
+        if mode != "decisive" or event != "workflow_job" or not isinstance(job, Mapping):
+            return False
+        if job.get("conclusion") not in ("success", "skipped"):
+            return False
+        repository = payload.get("repository")
+        repo = str(repository.get("full_name") or "") if isinstance(repository, Mapping) else ""
+        with self._lock:
+            known = self._run_keys.get((repo, job.get("run_id")))  # type: ignore[arg-type]
+        return known is not None and known[0] == "sha"  # a run that is no pull request's E2E: plain CI
+
+    def _mark(self, key: Key, *, delay: float | None = None, background: bool = False) -> None:
+        if not background:
+            with self._lock:
+                self._urgent.add(key)
+        self.dirty.mark(key, delay)
+
+    def mark(self, target: Target, delay: float | None = None) -> None:
         for number in target.numbers:
-            self.dirty.mark(("pr", target.repo, number))
+            self._mark(("pr", target.repo, number), delay=delay)
         if target.entry and target.head_sha:
-            self.dirty.mark(("entry", target.repo, target.head_sha))
+            self._mark(("entry", target.repo, target.head_sha), delay=delay)
         elif not target.numbers and target.run_id:
-            self.dirty.mark(("run", target.repo, target.run_id))
+            with self._lock:
+                known = self._run_keys.get((target.repo, target.run_id))
+            # a run is named once: no request to find it again
+            self._mark(known or ("run", target.repo, target.run_id), delay=delay)
         elif not target.numbers and target.head_sha:
-            self.dirty.mark(("sha", target.repo, target.head_sha))
+            self._mark(("sha", target.repo, target.head_sha), delay=delay)
+
+    def _remember(self, cache: OrderedDict[Any, Any], key: Any, value: Any) -> None:
+        with self._lock:
+            cache[key] = value
+            cache.move_to_end(key)
+            while len(cache) > LOOKUPS_KEPT:
+                cache.popitem(last=False)
 
     # --- work -------------------------------------------------------------------------------------------------------
 
@@ -122,50 +207,97 @@ class Service:
         client = self._clients.client_for(repo)
         return [p for p in paginate(client, f"/repos/{check_repo(repo)}/pulls", params={"state": "open"})]
 
+    def _held_back(self, key: Key, urgent: bool) -> bool:
+        """Whether the request budget says not to look now. Out of budget (or asked to stop by GitHub): everything waits
+        until it is given back. Low on budget: only what an event or a queue entry asked for goes on, and the sweeps'
+        own wait for the next sweep."""
+        owner = str(key[1]).split("/")[0]
+        wait = self.meter.pause(owner, self.config.budget_floor)
+        if wait > 0:
+            self._mark(key, delay=min(wait, PAUSE_MAX) + 1, background=not urgent)
+            self._say("held", key=list(key), seconds=round(wait), why="out of requests")
+            return True
+        left = self.meter.remaining(owner)
+        if not urgent and left is not None and left <= self.config.budget_reserve:
+            self._say("held", key=list(key), left=left, why="low on requests: only events are looked at")
+            return True
+        return False
+
     def handle(self, key: Key) -> None:
         kind, repo, which = key
+        with self._lock:
+            urgent = key in self._urgent
+            self._urgent.discard(key)
+        if self._held_back(key, urgent):
+            return
         if kind == "run":
             run = get(self._clients.client_for(repo), f"/repos/{check_repo(repo)}/actions/runs/{int(which)}")
             name = str(run.get("display_title") or "")
             queued, title = QUEUE_RUN.fullmatch(name), RUN_TITLE.fullmatch(name)
+            found: Key | None = None
             if queued:
-                self.dirty.mark(("entry", repo, queued["sha"]))
+                found = ("entry", repo, queued["sha"])
             elif title:
-                self.dirty.mark(("pr", repo, int(title["number"])))
+                found = ("pr", repo, int(title["number"]))
             elif SHA.fullmatch(str(run.get("head_sha") or "")):
-                self.dirty.mark(("sha", repo, str(run["head_sha"])))
+                found = ("sha", repo, str(run["head_sha"]))
+            if found is not None:
+                self._remember(self._run_keys, (repo, int(which)), found)
+                self._mark(found, background=not urgent)
             return
         if kind == "sha":
-            numbers = [int(p["number"]) for p in self.open_pulls(repo) if (p.get("head") or {}).get("sha") == which]
+            with self._lock:
+                numbers = list(self._sha_prs.get((repo, str(which))) or ())
+            if not numbers:
+                # The pulls of a commit (a fork's run names none): one request, not a listing of every open one.
+                client = self._clients.client_for(repo)
+                found_pulls = get(client, f"/repos/{check_repo(repo)}/commits/{which}/pulls")
+                numbers = [
+                    int(p["number"])
+                    for p in found_pulls if isinstance(found_pulls, list) and isinstance(p, Mapping)
+                    and p.get("state") == "open" and ((p.get("base") or {}).get("repo") or {}).get("full_name") == repo
+                ]  # fmt: skip
+                if numbers:
+                    self._remember(self._sha_prs, (repo, str(which)), tuple(numbers))
             self._say("found", repo=repo, sha=str(which)[:12], prs=numbers)
             for number in numbers:
-                self.dirty.mark(("pr", repo, number))
+                self._mark(("pr", repo, number), background=not urgent)
             if not numbers:
                 # The commit of a merge queue entry (or of no one): the look at the entry says which.
-                self.dirty.mark(("entry", repo, which))
+                self._mark(("entry", repo, which), background=not urgent)
             return
         if kind == "entry":
             self._entry(repo, str(which))
             return
         settings = self.config.repos[repo]
-        client = self._clients.client_for(repo)
+        client = OneLook(self._clients.client_for(repo))
         policy = self._policies.get(client, repo, settings.policy)
+        started = self._now()
         plan = self._reconcile(client, repo, int(which), policy, settings, app_id=self.config.app.id)
+        with self._lock:
+            self._looked[(repo, int(which))] = Looked(started, plan.head_sha, settled(plan))
         if self.config.dry_run:
             self._say("plan", dry_run=True, **plan.as_dict())
             return
         writer = Allowed(client)
-        branch = str(get(client, f"/repos/{check_repo(repo)}").get("default_branch") or "main") if plan.start else ""
+        branch = self.default_branch(repo) if plan.start else ""
         done = self._apply(writer, plan, settings, self.config.app.id, branch)
         self._say("applied", **plan.as_dict(), done=list(done))
 
     def default_branch(self, repo: str) -> str:
+        with self._lock:
+            kept = self._branches.get(repo)
+        if kept and self._now() - kept[1] < BRANCH_KEPT:
+            return kept[0]
         client = self._clients.client_for(repo)
-        return str(get(client, f"/repos/{check_repo(repo)}").get("default_branch") or "main")
+        branch = str(get(client, f"/repos/{check_repo(repo)}").get("default_branch") or "main")
+        with self._lock:
+            self._branches[repo] = (branch, self._now())
+        return branch
 
     def _entry(self, repo: str, sha: str) -> None:
         settings = self.config.repos[repo]
-        client = self._clients.client_for(repo)
+        client = OneLook(self._clients.client_for(repo))
         policy = self._policies.get(client, repo, settings.policy)
         branch = self.default_branch(repo)
         plan = self._reconcile_entry(client, repo, sha, policy, settings, app_id=self.config.app.id, branch=branch)
@@ -178,6 +310,10 @@ class Service:
 
     def failed(self, key: Key, exc: Exception) -> None:
         self._say("error", key=list(key), error=f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, GitHubError) and exc.status in (403, 429):
+            # Refused for asking too much: try again when GitHub says it is over, not at the next sweep.
+            wait = self.meter.pause(str(key[1]).split("/")[0])
+            self._mark(key, delay=min(max(wait, 30.0), PAUSE_MAX))
 
     def sweep_queue(self) -> None:
         """Mark the entries of every repository's merge queue (one request each): new entries are not announced."""
@@ -185,22 +321,58 @@ class Service:
             try:
                 client = self._clients.client_for(repo)
                 for entry in queue_entries(client, repo, self.default_branch(repo)):
-                    self.dirty.mark(("entry", repo, entry.sha))
+                    self._mark(("entry", repo, entry.sha), delay=0)
             except GitHubError as exc:
                 self._say("error", key=["queue-sweep", repo], error=str(exc))
 
+    def _needs_look(self, repo: str, pull: Mapping[str, Any], now: float) -> bool:
+        """Whether a pull request of the open list needs a look: it has not had one (a start), it changed after the last
+        one, or it is time for the net under a missed delivery."""
+        number = int(pull["number"])
+        looked = self._looked.get((repo, number))
+        updated = epoch(pull.get("updated_at"))
+        if looked is None:
+            # After a start nothing has been looked at. What changed in the last day goes first; the rest is spread over
+            # the full sweep, each pull request at a time of its own, so that a restart costs no more than any hour.
+            if updated is None or now - updated < RECENT:
+                return True
+            return now - self._booted >= (number * 97) % self.config.full_sweep_seconds
+        head = (pull.get("head") or {}).get("sha")
+        if (head and head != looked.sha) or updated is None or updated > looked.at - SKEW:
+            return True
+        age = now - looked.at
+        return age >= self.config.full_sweep_seconds or (not looked.settled and age >= self.config.unsettled_seconds)
+
     def sweep(self) -> None:
-        """Mark every open pull request of every repository, so that a missed delivery is caught up."""
+        """Catch up what a missed delivery left behind: list the open pull requests of every repository (a few
+        requests) and look at those that changed since their last look, those with work in flight, and, rarely, the
+        rest. The looks are spread over half a sweep, and wait when the request budget is low."""
         for repo in self.config.repos:
             try:
-                for pull in self.open_pulls(repo):
-                    self.dirty.mark(("pr", repo, int(pull["number"])))
+                now = self._now()
+                pulls = self.open_pulls(repo)
+                with self._lock:
+                    self._looked = {
+                        k: v
+                        for k, v in self._looked.items()
+                        if k[0] != repo or k[1] in {int(p["number"]) for p in pulls}
+                    }
+                    for pull in pulls:
+                        head = (pull.get("head") or {}).get("sha")
+                        if isinstance(head, str) and head:
+                            self._sha_prs[(repo, head)] = (int(pull["number"]),)
+                    while len(self._sha_prs) > LOOKUPS_KEPT:
+                        self._sha_prs.popitem(last=False)
+                    due = [int(p["number"]) for p in pulls if self._needs_look(repo, p, now)]
+                spread = max(self.config.sweep_seconds / 2, 3.0 * len(due))
+                for i, number in enumerate(due):
+                    self._mark(("pr", repo, number), delay=spread * i / len(due), background=True)
                 client = self._clients.client_for(repo)
                 for entry in queue_entries(client, repo, self.default_branch(repo)):
-                    self.dirty.mark(("entry", repo, entry.sha))
+                    self._mark(("entry", repo, entry.sha), delay=0)
+                self._say("swept", repo=repo, open=len(pulls), marked=len(due), pending=self.dirty.pending())
             except GitHubError as exc:
                 self._say("error", key=["sweep", repo], error=str(exc))
-        self._say("swept", pending=self.dirty.pending())
 
 
 def handler_for(service: Service) -> type[BaseHTTPRequestHandler]:
@@ -253,7 +425,14 @@ def serve(config_path: Path, token: str = "") -> int:
     config = load_config(config_path)
     if token and not config.dry_run:
         raise ConfigError("a person's token is only for a dry run: the service acts as the app")
-    clients: Clients = FixedToken(token) if token else AppTokens(config.app.id, config.app.key_file)
+    cache = EtagCache()
+    clients: Clients = (
+        FixedToken(token)
+        if token
+        else AppTokens(
+            config.app.id, config.app.key_file, http=lambda secret: ConditionalClient(HttpClient(secret), cache)
+        )
+    )
     service = Service(config, read_secret(config.webhook_secret_file), clients)
     start_workers(service.dirty, config.workers, service.handle, service.failed)
     stop = threading.Event()

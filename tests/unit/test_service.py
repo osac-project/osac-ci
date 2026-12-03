@@ -30,6 +30,8 @@ SHA = "a" * 40
 CONFIG = """
 webhook_secret_file: /run/secret
 app: {id: "123", key_file: /run/key.pem, login: "autopilot-poc[bot]"}
+debounce_seconds: 0
+job_debounce_seconds: 0
 repos:
   o/r: {}
 """
@@ -195,12 +197,22 @@ class Gh:
         self.fail = fail
         self.runs: dict[int, dict[str, Any]] = {}
         self.entries: list[str] = []  # commits of the merge queue entries
+        self.calls: list[str] = []  # every request, as "METHOD path"
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        self.calls.append(f"{method} {path}")
         if self.fail:
             return Response(502, {}, {})
         if method == "GET" and path == "/repos/o/r/pulls":
             return Response(200, self.pulls, {})
+        if method == "GET" and path.startswith("/repos/o/r/commits/") and path.endswith("/pulls"):
+            sha = path.split("/")[5]
+            found = [
+                {"number": p["number"], "state": "open", "base": {"repo": {"full_name": "o/r"}}}
+                for p in self.pulls
+                if (p.get("head") or {}).get("sha") == sha
+            ]
+            return Response(200, found, {})
         if method == "GET" and path == "/repos/o/r":
             return Response(200, {"default_branch": "trunk"}, {})
         if method == "POST" and path == "/graphql":
@@ -237,6 +249,8 @@ def make(
     class FakePlan:
         def __init__(self, repo_name: str, number: int) -> None:
             self.repo_name, self.number, self.start = repo_name, number, start
+            self.open, self.head_sha, self.e2e = True, SHA, "pending"
+            self.ci = type("Ci", (), {"state": "passed"})()
 
         def as_dict(self) -> dict[str, Any]:
             return {"repo": self.repo_name, "pr": self.number}
@@ -294,7 +308,7 @@ def test_a_delivery_of_another_repository_or_not_json_is_not_queued(said: list[d
 def test_a_commit_is_turned_into_its_open_pull_requests_by_a_worker(said: list[dict[str, Any]]) -> None:
     gh = Gh([{"number": 4, "head": {"sha": SHA}}, {"number": 5, "head": {"sha": "b" * 40}}])
     service = make(said, gh)
-    assert deliver(service, "workflow_job", repo(workflow_job={"head_sha": SHA})) == 202
+    assert deliver(service, "workflow_job", {**repo(workflow_job={"head_sha": SHA}), "action": "completed"}) == 202
     key = service.dirty.take(0)
     assert key == ("sha", "o/r", SHA)
     service.handle(key)
@@ -315,11 +329,12 @@ def test_the_sweep_marks_every_open_pull_request_and_survives_a_failure(said: li
     gh.entries = [SHA]
     service = make(said, gh)
     service.sweep()
-    taken = {service.dirty.take(0), service.dirty.take(0), service.dirty.take(0)}
-    assert taken == {("pr", "o/r", 4), ("pr", "o/r", 9), ("entry", "o/r", SHA)}, "the queue entries too"
+    assert service.dirty.pending() == 3, "both pull requests (none was looked at yet) and the queue entry"
+    assert {service.dirty.take(0), service.dirty.take(0)} == {("pr", "o/r", 4), ("entry", "o/r", SHA)}
+    assert service.dirty.take(0) is None, "the second pull request is spread over the sweep, not due yet"
     broken = make(said, Gh(fail=True))
     broken.sweep()
-    assert said[-2]["kind"] == "error" and said[-1] == {"kind": "swept", "pending": 0}
+    assert said[-1]["kind"] == "error" and said[-1]["key"] == ["sweep", "o/r"]
 
 
 def test_the_endpoint_answers_github_and_queues_the_work(said: list[dict[str, Any]]) -> None:

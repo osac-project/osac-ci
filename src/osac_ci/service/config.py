@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -59,7 +60,26 @@ class Config(_Strict):
     webhook_secret_file: Path
     app: App
     repos: dict[str, Repo] = Field(min_length=1)
-    sweep_seconds: int = Field(default=300, ge=30)  # every open pull request is looked at again this often
+    # The open pull requests are listed this often (a few requests) and the ones that need it are looked at again: those
+    # that changed since their last look, and, as a net for a missed delivery, those with work in flight every
+    # ``unsettled_seconds`` and all of them every ``full_sweep_seconds``. Looking at every pull request every time would
+    # spend the whole hourly API budget of the app on a repository with hundreds of open pull requests.
+    sweep_seconds: int = Field(default=300, ge=30)
+    unsettled_seconds: int = Field(default=900, ge=60)
+    full_sweep_seconds: int = Field(default=21600, ge=300)
+    # Which events of a job start a look. ``all``: every one. ``completed``: the end of each. ``decisive``: the end of a
+    # job that did not succeed, and the end of the run (which has its own event); a job of a plain CI run that succeeds
+    # changes nothing the service decides on, and a run of six jobs sends about twenty events. The jobs of the E2E runs
+    # the service starts always count: each suite's line is written as it ends. Check runs follow ``completed``.
+    job_events: Literal["all", "completed", "decisive"] = "decisive"
+    # A burst of events about one pull request becomes one look, this long after the first of them: 2 seconds for what
+    # people do (a review, a push), longer for the jobs of a run, which end one after another for minutes.
+    debounce_seconds: float = Field(default=2.0, ge=0, le=60)
+    job_debounce_seconds: float = Field(default=20.0, ge=0, le=300)
+    # Below this many requests left in the hour, only what an event or a queue entry asks for is looked at (the sweeps
+    # wait); below the floor nothing is, until GitHub gives the budget back.
+    budget_reserve: int = Field(default=1000, ge=0)
+    budget_floor: int = Field(default=50, ge=0)
     # The merge queue is read this often (one request per repository) and its entries are looked at: GitHub tells an app
     # when an entry is destroyed but not when one is created, so a new entry is found by this.
     queue_sweep_seconds: int = Field(default=60, ge=15)

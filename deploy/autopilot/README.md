@@ -19,3 +19,22 @@ The OSAC CI logic as one event-driven service (`osac-ci serve`, see `src/osac_ci
 
 The app is installed on the rehearsal repository only, and the service runs with `dry_run: true` until the steps that
 write are reviewed. See the security section of the plan for what the service may and may not do.
+
+## Scale
+
+An app's installation token may make about 5,000 requests an hour, and the service is only as fast as that allows. On a
+repository the size of osac (294 open pull requests, about 105 runs an hour) the first version would have asked for
+about 49,000 an hour; with the settings below it asks for about 2,600 (`tests/unit/test_scale_simulation.py`, which
+prints the table). What does it, all of it settings of the configuration:
+
+- `sweep_seconds`: how often the open pull requests are listed (a few requests). A pull request is looked at again only
+  when it changed since its last look, every `unsettled_seconds` while it has work in flight, and every
+  `full_sweep_seconds` as a net for a missed delivery. After a start, what changed in the last day goes first and the
+  rest is spread over the full sweep.
+- `debounce_seconds` (people's events) and `job_debounce_seconds` (jobs): a burst of events is one look.
+- `job_events`: `decisive` looks at a job that ends without success and at the end of a run, not at every job that
+  succeeds; `completed` at every end; `all` at every event.
+- Conditional reads (no setting): a read GitHub answers "not modified" costs nothing, so a look pays only for what
+  changed.
+- `budget_reserve` and `budget_floor`: below the reserve only events and queue entries are looked at; below the floor
+  nothing is, until GitHub gives the budget back (it names the time in every answer).
