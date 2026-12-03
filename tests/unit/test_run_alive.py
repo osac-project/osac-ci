@@ -43,8 +43,14 @@ def the_clock_of_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
     patching ``time.time`` would not reach it, so the name the callers look up is replaced by one that passes NOW."""
     real = e2e_check.run_is_alive
 
-    def with_the_clock(client: object, repo: str, run_id: int, now: object = lambda: NOW) -> bool:
-        return real(client, repo, run_id, now=now)  # type: ignore[arg-type]
+    def with_the_clock(
+        client: object,
+        repo: str,
+        run_id: int,
+        now: object = lambda: NOW,
+        queued_limit: float | None = e2e_check.QUEUED_TOO_LONG,
+    ) -> bool:
+        return real(client, repo, run_id, now=now, queued_limit=queued_limit)  # type: ignore[arg-type]
 
     monkeypatch.setattr(e2e_check, "run_is_alive", with_the_clock)
 
@@ -117,3 +123,25 @@ def test_the_end_of_the_last_suite_writes_the_total_when_the_claim_is_held_by_a_
 def test_a_claim_held_by_a_run_that_only_just_queued_is_still_left_alone() -> None:
     result, state = total_after_the_last_suite(120)
     assert result != "passed" and state == "in_progress"
+
+
+class QueuedSuite(Hub):
+    """The hub, where the run of the caas suite has been queued for four hours (the runners of its suite are busy)."""
+
+    def request(self, method: str, path: str, **kw: object) -> Response:
+        found = re.fullmatch(rf"{BASE}/actions/runs/(\d+)", path)
+        if method == "GET" and found and int(found.group(1)) == 502:
+            return Response(200, {"status": "queued", "run_started_at": iso(4 * 3600)})
+        return super().request(method, path, **kw)  # type: ignore[arg-type]
+
+
+def test_a_suite_run_that_waits_for_a_runner_keeps_the_check_waiting_however_long_it_has_waited() -> None:
+    """The limit is for the run that holds the claim. A suite that has queued for hours is still going to answer: when
+    another suite fails meanwhile, the total waits for it and does not say Failed."""
+    hub = QueuedSuite()
+    hub.status(VM, "failure", url="https://example.invalid/o/r/actions/runs/501/job/1", text="Failed")
+    hub.status(CA, "pending", url="https://example.invalid/o/r/actions/runs/502/job/1", text="Waiting for a runner")
+    result = e2e_check.sum_from_lines(hub, REPO, SHA, {"vmaas": VM, "caas": CA}, RUN_URL)  # type: ignore[arg-type]
+    assert result == "waiting"
+    last = [c for c in hub.check_runs if c["name"] == "E2E"][-1]
+    assert last["status"] == "in_progress" and "caas" in last["output"]["title"]
