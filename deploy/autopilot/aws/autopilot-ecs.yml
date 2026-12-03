@@ -197,10 +197,28 @@ Resources:
       Volumes:
         - Name: scratch  # the only writable place: the config and secrets files, and the history until it has a store
       ContainerDefinitions:
+        # A Fargate volume belongs to root: a step that runs first, as root, makes the scratch directory writable, so the
+        # service itself can run as an ordinary user.
+        - Name: prepare
+          Image: !Ref ImageUri
+          Essential: false
+          User: "0"
+          ReadonlyRootFilesystem: true
+          EntryPoint: [/bin/sh, -c]
+          Command: ["chmod 1777 /tmp"]
+          MountPoints: [{SourceVolume: scratch, ContainerPath: /tmp}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: prepare
         - Name: autopilot
           Image: !Ref ImageUri
           Essential: true
           User: "10001"
+          DependsOn:
+            - {ContainerName: prepare, Condition: SUCCESS}
           ReadonlyRootFilesystem: true
           EntryPoint: [/app/ecs-entrypoint.sh]
           PortMappings: [{ContainerPort: 8086, Protocol: tcp}]
