@@ -25,6 +25,7 @@ from osac_ci.e2e_start import suites_for_files
 from osac_ci.github.api import GitHubClient, GitHubError, check_repo
 from osac_ci.policy import Policy
 from osac_ci.service.config import Repo
+from osac_ci.service.panel import ci_detail, render
 from osac_ci.service.reconcile import (
     E2E_SUM,
     GATE,
@@ -169,7 +170,14 @@ def reconcile_entry(
             start, marker = needed, f"{STARTED}{int(now())}"
             e2e, e2e_why = "running", f"starting: {', '.join(start)}"
     gate_state, gate_why = gate(ci, e2e, False)
-    checks = (check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker), check_of(GATE, gate_state, gate_why))
+    rows = [("CI", ci.state, ci_detail(ci.passed, ci.failed, ci.running)), ("E2E", e2e, e2e_why)]
+    panel = render(
+        gate_state, gate_why, rows, sha, "merge queue entry of pull request", entry.number, run.url if run else ""
+    )
+    checks = (
+        check_of(E2E_SUM, e2e, e2e_why, run.url if run else "", marker),
+        check_of(GATE, gate_state, gate_why, summary=panel),
+    )
     cancel: tuple[int, ...] = ()
     if gate_state == "failed":
         # The entry is out: stop the rest of its work so the runners are free for the entries behind it.

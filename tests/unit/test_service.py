@@ -1400,3 +1400,69 @@ def policy_without_jira() -> Any:
     from osac_ci.policy import parse_policy
 
     return parse_policy('version: 1\nrepo: o/r\njobs:\n  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n')
+
+
+# the panel of the gate -----------------------------------------------------------------------------------------------
+
+
+def panel_of(plan: Any) -> str:
+    return next(c.summary for c in plan.checks if c.name == "CI Autopilot")
+
+
+def test_the_gate_carries_a_panel_of_what_it_is_made_of(policy: Any) -> None:
+    plan = look(Api(), policy)
+    panel = panel_of(plan)
+    assert panel.startswith("### CI Autopilot: Waiting\n")
+    assert "| E2E | Running | starting: alpha, beta |" in panel
+    assert "| CI | Passed | 2 passed |" in panel
+    assert "&nbsp;&nbsp;&nbsp;Alpha | Queued | Waiting for a runner |" in panel, "each suite under the E2E row"
+    assert f"pull request #7, commit `{SHA[:12]}`" in panel
+    assert "E2E run](" not in panel, "no run yet: no link"
+
+
+def test_the_panel_has_the_jira_row_only_when_the_policy_has_a_jira_line() -> None:
+    from osac_ci.policy import parse_policy
+
+    with_jira = parse_policy(
+        "version: 1\nrepo: o/r\njira_reference: {mode: title}\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n'
+    )
+    api = Api()
+    api.pull = {"title": "no key here", "labels": []}  # type: ignore[attr-defined]
+    panel = panel_of(look(api, with_jira, action=Action.ALREADY_PASSED))
+    assert "| Jira reference | Failed | No Jira reference: start the title with OSAC-1234: or NO-ISSUE: |" in panel
+    assert "Jira reference" not in panel_of(look(Api(), policy_without_jira(), action=Action.ALREADY_PASSED))
+
+
+def test_a_panel_that_changed_is_written_though_the_title_did_not_and_one_that_did_not_is_kept(policy: Any) -> None:
+    from osac_ci.service.writer import Check, Existing, differs
+
+    have = Existing(1, "in_progress", "", "waiting for E2E", "", "", "", "### one\n")
+    assert not differs(Check("x", "in_progress", "", "waiting for E2E", "### one\n"), have)
+    assert not differs(Check("x", "in_progress", "", "waiting for E2E", "### one"), have), (
+        "a trailing newline is nothing"
+    )
+    assert differs(Check("x", "in_progress", "", "waiting for E2E", "### two\n"), have)
+    assert not differs(Check("x", "in_progress", "", "waiting for E2E"), have), "a check with no panel is left as it is"
+
+
+def test_the_service_rewrites_the_gate_when_only_its_panel_changed(policy: Any) -> None:
+    api = Api()
+    plan = look(api, policy, action=Action.ALREADY_PASSED)
+    reconcile.apply(api, plan, Repo(), "123", "trunk")
+    gate = next(c for c in api.own if c["name"] == "CI Autopilot")
+    assert gate["output"]["summary"].startswith("### CI Autopilot")
+    again = look(api, policy, action=Action.ALREADY_PASSED)
+    assert reconcile.apply(api, again, Repo(), "123", "trunk") == (), "nothing changed: nothing written"
+    gate["output"]["summary"] = "### an older panel"
+    done = reconcile.apply(api, look(api, policy, action=Action.ALREADY_PASSED), Repo(), "123", "trunk")
+    assert [d for d in done if "CI Autopilot" in d], "the panel was old: the gate is rewritten"
+
+
+def test_the_panel_of_a_queue_entry_says_whose_it_is(policy: Any) -> None:
+    api = QueueApi()
+    api.queue_ci = [{"id": 70, "event": "merge_group", "status": "in_progress"}]
+    api.ci_jobs = [job("unit", conclusion="failure"), job("lint", "in_progress", None)]
+    plan = look_entry(api, policy)
+    panel = next(c.summary for c in plan.checks if c.name == "CI Autopilot")
+    assert "merge queue entry of pull request #" in panel and "| CI | Failed | failed: unit; running: lint |" in panel

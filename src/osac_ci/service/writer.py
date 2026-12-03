@@ -88,6 +88,7 @@ class Existing:
     url: str
     external_id: str
     started_at: str
+    summary: str = ""
 
 
 def own_checks(client: GitHubClient, repo: str, sha: str, app_id: str) -> dict[str, Existing]:
@@ -103,13 +104,16 @@ def own_checks(client: GitHubClient, repo: str, sha: str, app_id: str) -> dict[s
         output = raw.get("output") if isinstance(raw.get("output"), Mapping) else {}
         found[name] = Existing(run_id, str(raw.get("status") or ""), str(raw.get("conclusion") or ""),
                                str(output.get("title") or ""), str(raw.get("details_url") or ""),
-                               str(raw.get("external_id") or ""), str(raw.get("started_at") or ""))  # fmt: skip
+                               str(raw.get("external_id") or ""), str(raw.get("started_at") or ""),
+                               str(output.get("summary") or ""))  # fmt: skip
     return found
 
 
 def differs(want: Check, have: Existing) -> bool:
     if (want.status, want.title[:140]) != (have.status, have.title):
         return True
+    if want.summary and want.summary.strip() != have.summary.strip():
+        return True  # a check with a panel is rewritten when the panel changes, though its title did not
     if want.status == "completed" and want.conclusion != have.conclusion:
         return True
     return bool(want.url) and want.url != have.url
