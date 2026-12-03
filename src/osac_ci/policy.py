@@ -419,6 +419,21 @@ class JiraReference(_Strict):
         return value
 
 
+class Flakes(_Strict):
+    """Whether a failed job is this pull request's fault, judged from what the history of the service recorded about
+    the same job on other pull requests (see service/flakes.py). ``act: report`` only says it in the panel and the
+    history."""
+
+    window_days: int = Field(default=7, ge=1, le=14, description="How far back the history of the job is read")
+    infra_steps: tuple[str, ...] = Field(
+        default=(), description="Steps that set things up (an image build, a cluster install) rather than test"
+    )
+    min_runs: int = Field(default=5, ge=1, description="Runs of the job in the window below which there is no verdict")
+    other_prs: int = Field(default=2, ge=1, description="Other pull requests with the same failure that make a flake")
+    broken_prs: int = Field(default=3, ge=2, description="Other pull requests failing it, none passing: main broken")
+    act: Literal["report"] = "report"
+
+
 class Policy(_Strict):
     version: Literal[1]
     repo: str = Field(min_length=3)
@@ -436,6 +451,8 @@ class Policy(_Strict):
     fast_track: FastTrack | None = None
     # The Jira reference as a line of the service (see JiraReference). Absent: no such line.
     jira_reference: JiraReference | None = None
+    # Flake verdicts on failed jobs (see Flakes); they need the service's history. Absent: none.
+    flakes: Flakes | None = None
     # What the repository adds to the central rules of policy/flow.yml: only `checks.not_cheap_extra` (check names that
     # are not "cheap"). Anything else is refused when the policy loads.
     flow: dict[str, Any] | None = None

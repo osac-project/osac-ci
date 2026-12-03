@@ -218,12 +218,17 @@ class Plan:
 
 
 class NoPolicies:
-    def get(self, *_args: Any) -> None:
-        return None
+    """The policy the service reads, reduced to what a look asks of it: the flakes setting."""
+
+    def __init__(self, flakes: Any = None) -> None:
+        self.flakes = flakes
+
+    def get(self, *_args: Any) -> Any:
+        return self
 
 
 class World:
-    def __init__(self, debounce: float = 0, extra: str = "", comment: bool = False) -> None:
+    def __init__(self, debounce: float = 0, extra: str = "", comment: bool = False, flakes: Any = None) -> None:
         self.clock = Clock()
         self.gh = Gh(self.clock)
         self.said: list[dict[str, Any]] = []
@@ -238,7 +243,7 @@ class World:
             ),
             SECRET,
             self.gh,  # type: ignore[arg-type]
-            policies=NoPolicies(),  # type: ignore[arg-type]
+            policies=NoPolicies(flakes),  # type: ignore[arg-type]
             reconcile_fn=self.reconcile,
             apply_fn=lambda *a, **k: (),
             say=lambda kind, **f: self.said.append({"kind": kind, **f}),

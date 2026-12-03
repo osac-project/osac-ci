@@ -58,3 +58,23 @@ starts with a hidden marker; the service finds it by that marker and its own log
 place (an edit notifies no one), and never touches anyone else's comment. Off by default: the panel is then only in the
 check. The service still cannot approve or merge: `issues: write` allows neither, and the allowlist in `writer.py`
 lists only creating the comment and changing it.
+
+## Flake verdicts
+
+With `flakes:` in the repository's policy file (and `history:` in the service's configuration) a job that fails gets a
+verdict under the panel, in the check and in the comment, and in the history as `flake:<job>`: **Likely a flake**,
+**Infrastructure**, **Main may be broken**, **Likely this change** or **Unknown**, each with the signals behind it. A job
+that failed and then passed on a re-run of the same commit is reported as a flake too. It is a guess from what the history
+recorded about the same job on other pull requests in the window; it re-runs nothing and labels nothing (`act: report`).
+
+```yaml
+flakes:
+  window_days: 7            # how far back the job's history is read (1 to 14)
+  infra_steps: ["Build and load component images", "Install OSAC"]   # setup steps, not tests
+  min_runs: 5               # fewer runs than this in the window: Unknown
+  other_prs: 2              # other pull requests with the same failure that make a flake
+  broken_prs: 3             # other pull requests failing it with none passing: main may be broken
+  act: report
+```
+
+Not used yet: the failing test from the JUnit output, and the files of the change against what the job covers.

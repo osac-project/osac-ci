@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from osac_ci.github.api import check_repo
+from osac_ci.service.flakes import JobIndex, Seen
 
 VERSION = 1
 KINDS = ("jobs", "states", "actions")
@@ -119,10 +120,11 @@ class History:
         self._keys: OrderedDict[str, None] = OrderedDict()
         self._last: OrderedDict[str, str] = OrderedDict()
         self._loaded: set[str] = set()
+        self.index = JobIndex()  # the jobs that ended in the last days, for the flake verdicts
 
     # --- what is remembered -----------------------------------------------------------------------------------------
 
-    def _load(self, repo: str) -> None:
+    def load(self, repo: str) -> None:
         """Read back the newest files of a repository, once, so that a restart records nothing twice."""
         with self._lock:
             if repo in self._loaded:
@@ -130,11 +132,13 @@ class History:
             self._loaded.add(repo)
         for record in self._sink.recent(repo):
             self._remember(record)
+        self.index.prune(self._clock())
 
     def _remember(self, record: Mapping[str, Any]) -> None:
         with self._lock:
             if record.get("kind") == "job":
                 self._keys[str(record.get("key"))] = None
+                self._index(record)
             elif record.get("kind") == "state":
                 data = record.get("data")
                 if isinstance(data, Mapping):
@@ -142,6 +146,17 @@ class History:
             for held in (self._keys, self._last):
                 while len(held) > KEPT:
                     held.popitem(last=False)
+
+    def _index(self, record: Mapping[str, Any]) -> None:
+        data = record.get("data")
+        at = _epoch(str(record.get("ts") or ""))
+        if not isinstance(data, Mapping) or at is None:
+            return
+        pr = record.get("pr")
+        self.index.add(
+            Seen(at, pr if isinstance(pr, int) else None, str(record.get("sha") or ""), str(data.get("name") or ""),
+                 int(data.get("attempt") or 1), str(data.get("conclusion") or ""), str(data.get("failed_step") or ""))
+        )  # fmt: skip
 
     # --- records ----------------------------------------------------------------------------------------------------
 
@@ -187,7 +202,7 @@ class History:
         """Record what one look saw and did: the jobs that ended (once each), the states that changed, and the actions
         it took. ``states`` is field -> (value, why); ``scope`` is ``pr`` or ``entry``; ``reasons`` gives the why of an
         action by its first word. Returns how many records were written."""
-        self._load(repo)
+        self.load(repo)
         records: list[dict[str, Any]] = []
         if "jobs" in self._kinds:
             for job in ended:

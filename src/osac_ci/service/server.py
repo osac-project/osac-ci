@@ -13,7 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,10 +24,11 @@ from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
+from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
-from osac_ci.service.reconcile import Policies, apply, reconcile
+from osac_ci.service.reconcile import GATE, Policies, apply, reconcile
 from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
 from osac_ci.service.writer import Allowed, comment_body, put_comment
@@ -283,9 +284,10 @@ class Service:
         plan = self._reconcile(client, repo, int(which), policy, settings, app_id=self.config.app.id)
         with self._lock:
             self._looked[(repo, int(which))] = Looked(started, plan.head_sha, settled(plan))
+        plan, verdicts = self._with_flakes(repo, plan, policy.flakes)
         if self.config.dry_run:
             self._say("plan", dry_run=True, **plan.as_dict())
-            self._remember_look(repo, plan, ())
+            self._remember_look(repo, plan, (), verdicts)
             return
         writer = Allowed(client)
         branch = self.default_branch(repo) if plan.start else ""
@@ -293,7 +295,7 @@ class Service:
         if settings.comment and plan.open:
             done = (*done, *self._comment(writer, repo, plan))
         self._say("applied", **plan.as_dict(), done=list(done))
-        self._remember_look(repo, plan, done)
+        self._remember_look(repo, plan, done, verdicts)
 
     def _comment(self, writer: Allowed, repo: str, plan: Any) -> tuple[str, ...]:
         """The panel comment of the pull request: made once, then changed in place when the panel changes."""
@@ -311,12 +313,47 @@ class Service:
                 self._comments.pop(next(iter(self._comments)))
         return () if how == "kept" else (f"{how} the panel comment",)
 
-    def _remember_look(self, repo: str, plan: Any, done: Sequence[str]) -> None:
+    def _with_flakes(self, repo: str, plan: Any, cfg: Any) -> tuple[Any, dict[str, tuple[str, str]]]:
+        """Say, under the panel, whether the jobs that failed (or passed on a re-run) look like flakes (see flakes.py).
+        Returns the plan with the section added and the verdicts as states for the history. It needs the history."""
+        if cfg is None or self.history is None or not plan.open or not plan.ended:
+            return plan, {}
+        try:
+            self.history.load(repo)
+            now = self._now()
+            verdicts = []
+            for job in plan.ended:
+                if job.conclusion in FAIL:
+                    verdicts.append(judge(self.history.index, name=job.name, step=job.failed_step, pr=plan.number,
+                                          attempt=job.attempt, now=now, window_days=cfg.window_days,
+                                          infra_steps=cfg.infra_steps, min_runs=cfg.min_runs, other_prs=cfg.other_prs,
+                                          broken_prs=cfg.broken_prs))  # fmt: skip
+                elif job.conclusion == "success":
+                    found = recovered(self.history.index, name=job.name, sha=plan.head_sha, attempt=job.attempt,
+                                      now=now, window_days=cfg.window_days)  # fmt: skip
+                    if found is not None:
+                        verdicts.append(found)
+        except Exception as exc:  # noqa: BLE001 - a verdict is a view: its failure must not stop the look
+            self._say("flakes-error", repo=repo, pr=plan.number, error=f"{type(exc).__name__}: {exc}")
+            return plan, {}
+        extra = section(verdicts)
+        if not extra:
+            return plan, {}
+        checks = tuple(
+            replace(c, summary=c.summary + extra) if c.name == GATE and c.summary else c for c in plan.checks
+        )
+        plan = replace(plan, checks=checks, comment=plan.comment + extra if plan.comment else "")
+        return plan, {f"flake:{v.job}": (v.verdict, v.text()) for v in verdicts}
+
+    def _remember_look(
+        self, repo: str, plan: Any, done: Sequence[str], verdicts: Mapping[str, tuple[str, str]] | None = None
+    ) -> None:
         """The history of one look at a pull request (see history.py). It never stops the look."""
         if self.history is None:
             return
         ci_why = f"failed: {', '.join(plan.ci.failed)}" if plan.ci.failed else ""
         states = {"ci": (plan.ci.state, ci_why), "e2e": (plan.e2e, plan.e2e_why), "gate": (plan.gate, plan.gate_why)}
+        states |= verdicts or {}
         reasons = {"started": f"the E2E decision was {plan.decision}", "created": plan.gate_why,
                    "updated": plan.gate_why, "cancelled": "a newer commit made the run stale"}  # fmt: skip
         try:

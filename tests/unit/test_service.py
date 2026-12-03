@@ -267,8 +267,10 @@ def make(
         return ("did",)
 
     class FakePolicies:
-        def get(self, *_args: Any) -> None:
-            return None
+        flakes = None
+
+        def get(self, *_args: Any) -> Any:
+            return self
 
     return server.Service(
         parse_config(config),

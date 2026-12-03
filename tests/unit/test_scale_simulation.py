@@ -146,8 +146,10 @@ class Conditional:
 
 
 class NoPolicies:
-    def get(self, *_args: Any) -> None:
-        return None
+    flakes = None
+
+    def get(self, *_args: Any) -> Any:
+        return self
 
 
 @dataclass
