@@ -313,8 +313,8 @@ def test_the_summary_counts_runs_failures_and_the_middle_duration_per_job(tmp_pa
     )
     table = history.summary(history.all_records(tmp_path))
     assert table["records"] == {"job": 4, "state": 1}
-    assert table["jobs"]["job-1"] == {"runs": 2, "failed": 0, "median_seconds": 600}
-    assert table["jobs"]["job-2"] == {"runs": 1, "failed": 1, "median_seconds": 150}
+    assert table["jobs"]["job-1"] == {"runs": 2, "failed": 0, "skipped": 0, "median_seconds": 600}
+    assert table["jobs"]["job-2"] == {"runs": 1, "failed": 1, "skipped": 0, "median_seconds": 150}
     assert history.summary(history.all_records(tmp_path), since="2999")["records"] == {}
 
 
@@ -327,3 +327,18 @@ def test_the_history_command_shows_and_summarises(tmp_path: Path, capsys: pytest
     assert [r["pr"] for r in shown] == [2]
     assert main(["history", "--path", str(tmp_path), "summary", "--repo", REPO]) == 0
     assert json.loads(capsys.readouterr().out)["jobs"]["job-2"]["failed"] == 1
+
+
+def test_a_job_that_was_skipped_is_counted_apart_and_does_not_pull_the_duration_down(tmp_path: Path) -> None:
+    h = make(tmp_path)
+    skipped = JobEnd(5, "docs", 1, 1, "skipped", "2026-12-03T10:00:00Z", "2026-12-03T10:00:00Z")
+    h.look(
+        REPO,
+        "pr",
+        1,
+        SHA,
+        {},
+        [job(1), skipped, JobEnd(6, "docs", 2, 1, "success", "2026-12-03T10:00:00Z", "2026-12-03T10:01:00Z")],
+    )
+    docs = history.summary(history.all_records(tmp_path))["jobs"]["docs"]
+    assert docs == {"runs": 1, "failed": 0, "skipped": 1, "median_seconds": 60}

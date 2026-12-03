@@ -258,7 +258,10 @@ def summary(records: Iterable[Mapping[str, Any]], since: str = "") -> dict[str, 
         data = record.get("data")
         if kind != "job" or not isinstance(data, Mapping):
             continue
-        row = jobs.setdefault(str(data.get("name")), {"runs": 0, "failed": 0, "seconds": []})
+        row = jobs.setdefault(str(data.get("name")), {"runs": 0, "failed": 0, "skipped": 0, "seconds": []})
+        if data.get("conclusion") == "skipped":
+            row["skipped"] += 1  # it did not run: it says nothing about how often the job fails, or how long it takes
+            continue
         row["runs"] += 1
         row["failed"] += 1 if data.get("conclusion") not in ("success", "skipped") else 0
         if isinstance(data.get("seconds"), int):
@@ -267,6 +270,7 @@ def summary(records: Iterable[Mapping[str, Any]], since: str = "") -> dict[str, 
         name: {
             "runs": row["runs"],
             "failed": row["failed"],
+            "skipped": row["skipped"],
             "median_seconds": sorted(row["seconds"])[len(row["seconds"]) // 2] if row["seconds"] else None,
         }
         for name, row in sorted(jobs.items())
