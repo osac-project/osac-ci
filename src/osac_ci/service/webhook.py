@@ -21,6 +21,7 @@ RUN_TITLE = re.compile(r"Autopilot [A-Za-z0-9 ]+ · #(?P<number>[0-9]+) · (?P<s
 # The E2E run of a merge queue entry: named for the entry's commit (its pull request number is only for people).
 QUEUE_RUN = re.compile(r"Autopilot E2E queue · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")
 SHA = re.compile(r"[0-9a-f]{40}")
+EARLY = {"opened": "new", "reopened": "check", "ready_for_review": "check"}  # the actions that start the comment
 
 
 def signature_ok(secret: bytes, body: bytes, header: str | None) -> bool:
@@ -42,6 +43,10 @@ class Target:
     head_sha: str = ""
     run_id: int = 0  # a job's run: the E2E run the service started is on the default branch, found by its name
     entry: bool = False  # head_sha is the commit of a merge queue entry, not of a pull request
+    # A pull request that was just opened ("new": no comment of the service can be there yet) or came back ("check": it
+    # may have one). The service then makes its comment before anything else, because a comment cannot be moved and the
+    # bots that comment on a pull request do it within seconds of it opening.
+    early: str = ""
 
 
 def _repo(payload: Mapping[str, Any]) -> str:
@@ -84,7 +89,8 @@ def target_of(event: str, payload: Mapping[str, Any], app_login: str = "") -> Ta
     if event in ("pull_request", "pull_request_review"):
         pr = payload.get("pull_request")
         numbers = _number(pr.get("number")) if isinstance(pr, Mapping) else ()
-        return Target(repo, numbers) if numbers else None
+        early = EARLY.get(str(payload.get("action"))) if event == "pull_request" else None
+        return Target(repo, numbers, early=early or "") if numbers else None
     if event == "issue_comment":
         issue = payload.get("issue")
         comment = payload.get("comment")

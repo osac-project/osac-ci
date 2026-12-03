@@ -41,6 +41,9 @@ RECENT = 86_400  # a pull request changed within this many seconds is looked at 
 SKEW = 5  # seconds of difference allowed between GitHub's clock and ours when comparing an update with a look
 PAUSE_MAX = 900  # the longest a look is put off because of the request budget
 JOB_EVENTS = ("workflow_job", "check_run", "check_suite")
+PLACEHOLDER = (
+    "### CI Autopilot: starting\n\nReading the state of this pull request. The table appears here in a few seconds."
+)
 
 # A key of work: ("pr", repo, number) to look at a pull request, ("entry", repo, sha) to look at a merge queue entry,
 # ("sha", repo, sha) to find the pull requests of a commit first, or ("run", repo, run id) to find the pull request or
@@ -126,6 +129,7 @@ class Service:
         self._sha_prs: OrderedDict[tuple[str, str], tuple[int, ...]] = OrderedDict()
         self._branches: dict[str, tuple[str, float]] = {}
         self._comments: dict[tuple[str, int], tuple[int, str]] = {}  # the panel comment of a pull request: (id, text)
+        self._early: dict[Key, str] = {}  # pull requests whose comment is to be made before the look: "new" or "check"
         self._booted = (clock or time.time)()
         self.history: History | None = (
             History(FileSink(config.history.path), config.history.events, clock or time.time, say)
@@ -191,7 +195,11 @@ class Service:
 
     def mark(self, target: Target, delay: float | None = None) -> None:
         for number in target.numbers:
-            self._mark(("pr", target.repo, number), delay=delay)
+            if target.early:
+                with self._lock:
+                    self._early[("pr", target.repo, number)] = target.early
+            # The comment is made at once; the look that fills it in is not delayed either.
+            self._mark(("pr", target.repo, number), delay=0 if target.early else delay)
         if target.entry and target.head_sha:
             self._mark(("entry", target.repo, target.head_sha), delay=delay)
         elif not target.numbers and target.run_id:
@@ -279,6 +287,10 @@ class Service:
             return
         settings = self.config.repos[repo]
         client = OneLook(self._clients.client_for(repo))
+        with self._lock:
+            early = self._early.pop(key, "")
+        if early and settings.comment and not self.config.dry_run:
+            self._reserve_comment(Allowed(client), repo, int(which), fresh=early == "new")
         policy = self._policies.get(client, repo, settings.policy)
         started = self._now()
         plan = self._reconcile(client, repo, int(which), policy, settings, app_id=self.config.app.id)
@@ -296,6 +308,26 @@ class Service:
             done = (*done, *self._comment(writer, repo, plan))
         self._say("applied", **plan.as_dict(), done=list(done))
         self._remember_look(repo, plan, done, verdicts)
+
+    def _reserve_comment(self, writer: Allowed, repo: str, number: int, *, fresh: bool) -> None:
+        """Make the panel comment now, with a short placeholder, so that it is the first comment of the pull request
+        (a comment cannot be moved). The look that follows fills it in. A pull request that was just opened has no
+        comment: it is posted without looking for one. One that came back may have it: it is found and left as it is."""
+        key = (repo, number)
+        with self._lock:
+            known = self._comments.get(key)
+        if known is not None:
+            return
+        try:
+            _, now = put_comment(
+                writer, repo, number, comment_body(PLACEHOLDER), self.config.app.login, None,
+                create_only=True, nothing_there=fresh,
+            )  # fmt: skip
+        except GitHubError as exc:
+            self._say("comment-error", repo=repo, pr=number, error=str(exc))
+            return
+        with self._lock:
+            self._comments[key] = now
 
     def _comment(self, writer: Allowed, repo: str, plan: Any) -> tuple[str, ...]:
         """The panel comment of the pull request: made once, then changed in place when the panel changes."""

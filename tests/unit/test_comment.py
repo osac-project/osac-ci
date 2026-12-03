@@ -213,3 +213,114 @@ def test_a_refusal_to_change_the_comment_it_knows_is_an_error_and_a_missing_one_
     assert api.calls == [], "refused at the first edit: no looking for another comment to try"
     with pytest.raises(GitHubError):
         put_comment(api, "o/r", 7, comment_body("newer"), LOGIN, None)  # type: ignore[arg-type]
+
+
+# the comment that is made first -------------------------------------------------------------------------------
+
+
+def opened(action: str = "opened") -> dict[str, Any]:
+    return {**repo(pull_request={"number": 4}), "action": action}
+
+
+def test_only_a_pull_request_that_starts_or_comes_back_asks_for_its_comment_first() -> None:
+    from osac_ci.service import webhook
+
+    for action, early in (("opened", "new"), ("reopened", "check"), ("ready_for_review", "check"), ("synchronize", ""),
+                          ("edited", ""), ("closed", ""), ("labeled", "")):  # fmt: skip
+        assert webhook.target_of("pull_request", opened(action)).early == early, action  # type: ignore[union-attr]
+    review = {**repo(pull_request={"number": 4}), "action": "opened"}
+    assert webhook.target_of("pull_request_review", review).early == ""  # type: ignore[union-attr]
+
+
+def calls_in_order(world: World, api: Comments) -> list[str]:
+    log: list[str] = []
+    inner = world.service._reconcile
+
+    def reconcile(*a: Any, **k: Any) -> Any:
+        log.append("look")
+        return inner(*a, **k)
+
+    world.service._reconcile = reconcile
+    real = api.request
+
+    def spy(method: str, path: str, **kw: Any) -> Response:
+        log.append(f"{method} comments" if "comments" in path else path)
+        return real(method, path, **kw)
+
+    api.request = spy  # type: ignore[method-assign]
+    return log
+
+
+def run(world: World) -> None:
+    while (key := world.service.dirty.take(0)) is not None:
+        try:
+            world.service.handle(key)
+        finally:
+            world.service.dirty.done(key)
+
+
+def test_an_opened_pull_request_gets_its_comment_before_anything_else_is_read() -> None:
+    world, api, _ = comment_world()
+    world.service.config = world.service.config.model_copy(update={"debounce_seconds": 5.0})
+    world.service.dirty._delay = 5.0
+    log = calls_in_order(world, api)
+    assert deliver(world.service, "pull_request", opened()) == 202
+    run(world)  # take(0) gives the key only when it is due: it is, at once, though the wait of other events is 5 s
+    assert log[:2] == ["POST comments", "look"], "the comment first, then the look"
+    assert [c["body"] for c in api.items][0].startswith(COMMENT_MARKER) and len(api.items) == 1
+    assert "GET /repos/o/r/issues/7/comments" not in api.calls, "a pull request just opened has no comment to look for"
+
+
+def test_the_look_fills_in_the_placeholder_it_made_and_does_not_make_another() -> None:
+    world, api, plans = comment_world()
+    deliver(world.service, "pull_request", opened())
+    run(world)
+    assert [c["id"] for c in api.items] == [101] and "starting" not in api.items[0]["body"]
+    assert api.items[0]["body"] == comment_body(plans[0].comment)
+    assert [c for c in api.calls if c.startswith("POST")] == ["POST /repos/o/r/issues/7/comments"]
+    assert [c for c in api.calls if c.startswith("PATCH")] == ["PATCH /repos/o/r/issues/comments/101"]
+
+
+def test_a_placeholder_is_what_the_comment_says_until_the_first_look_has_read_the_pull_request() -> None:
+    world, api, _ = comment_world()
+    seen_while_looking: list[str] = []
+    world.service._reconcile = lambda *a, **k: (seen_while_looking.append(api.items[0]["body"]), Plan())[1]
+    deliver(world.service, "pull_request", opened())
+    run(world)
+    assert "### CI Autopilot: starting" in seen_while_looking[0] and seen_while_looking[0].startswith(COMMENT_MARKER)
+
+
+def test_a_pull_request_that_came_back_keeps_the_comment_it_has_and_a_placeholder_never_replaces_a_panel() -> None:
+    world, api, plans = comment_world()
+    api.items.append(
+        person(55, comment_body("### CI Autopilot: Passed\n\nthe old panel"), world.service.config.app.login)
+    )
+    plans[0] = Plan("### CI Autopilot: Passed\n\nthe old panel")
+    deliver(world.service, "pull_request", opened("reopened"))
+    seen_first: list[str] = []
+    inner = world.service._reconcile
+    world.service._reconcile = lambda *a, **k: (seen_first.append(api.items[0]["body"]), inner(*a, **k))[1]
+    run(world)
+    assert "the old panel" in seen_first[0], "the placeholder did not replace the panel"
+    assert len(api.items) == 1 and not [c for c in api.calls if c.startswith("POST")]
+
+
+def test_no_comment_is_reserved_without_the_setting_and_a_refusal_does_not_stop_the_look() -> None:
+    off, api_off, _ = comment_world(comment=False)
+    deliver(off.service, "pull_request", opened())
+    run(off)
+    assert api_off.calls == [] and api_off.items == []
+    world, api, _ = comment_world()
+    api.fail_post = True
+    deliver(world.service, "pull_request", opened())
+    run(world)
+    errors = [s for s in world.said if s["kind"] == "comment-error"]
+    assert len(errors) == 2, "the placeholder at the start and the panel at the end both said they were refused"
+    assert any(s["kind"] == "applied" for s in world.said), "and the look went on"
+
+
+def test_a_comment_the_service_already_knows_is_not_reserved_again() -> None:
+    world, api, _ = comment_world()
+    world.service._comments[("o/r", 4)] = (9, "known")
+    world.service._reserve_comment(Allowed(api), "o/r", 4, fresh=True)  # type: ignore[arg-type]
+    assert api.calls == [] and api.items == []

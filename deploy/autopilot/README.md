@@ -78,3 +78,11 @@ flakes:
 ```
 
 Not used yet: the failing test from the JUnit output, and the files of the change against what the job covers.
+
+### The comment is made first
+
+A comment cannot be moved, and bots such as CodeRabbit comment within seconds of a pull request opening. With
+`comment: true` the service therefore makes its comment before it reads anything else about a pull request that was just
+opened: a short "starting" placeholder, posted without looking for an existing comment (none can be there) and without
+the wait other events have. The look that follows fills the same comment in. A pull request that was reopened, or taken
+out of draft, has its comment looked for and kept as it is: a placeholder never replaces a panel.

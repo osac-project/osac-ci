@@ -154,11 +154,22 @@ def _same(a: str, b: str) -> bool:
 
 
 def put_comment(
-    client: GitHubClient, repo: str, number: int, body: str, login: str, known: tuple[int, str] | None
+    client: GitHubClient,
+    repo: str,
+    number: int,
+    body: str,
+    login: str,
+    known: tuple[int, str] | None,
+    *,
+    create_only: bool = False,
+    nothing_there: bool = False,
 ) -> tuple[str, tuple[int, str]]:
     """The panel comment of a pull request, written once and changed in place. ``known`` is the (id, body) of the
     comment as the service wrote it last, which saves looking for it. Only a comment that has the marker and was written
     by ``login`` is ever changed: a person's comment, even one that copies the marker, is left alone.
+    ``create_only`` makes the comment when there is none and leaves one that is there as it is (a placeholder must not
+    replace a panel); ``nothing_there`` says the pull request was opened a moment ago, so none can exist and the
+    comments are not listed.
     Returns what was done (created, updated or kept) and the (id, body) now."""
     repo = check_repo(repo)
     if known is not None and _same(known[1], body):
@@ -169,18 +180,24 @@ def put_comment(
             return "updated", (known[0], body)
         if answer.status != 404:
             raise GitHubError(answer.status, "changing the panel comment failed")
-    found = next(
-        (
-            c
-            for c in paginate(client, f"/repos/{repo}/issues/{number}/comments")
-            if isinstance(c, Mapping)
-            and isinstance(c.get("id"), int)
-            and (c.get("user") or {}).get("login") == login
-            and str(c.get("body") or "").startswith(COMMENT_MARKER)
-        ),
-        None,
+    found = (
+        None
+        if nothing_there
+        else next(
+            (
+                c
+                for c in paginate(client, f"/repos/{repo}/issues/{number}/comments")
+                if isinstance(c, Mapping)
+                and isinstance(c.get("id"), int)
+                and (c.get("user") or {}).get("login") == login
+                and str(c.get("body") or "").startswith(COMMENT_MARKER)
+            ),
+            None,
+        )
     )
     if found is not None:
+        if create_only:
+            return "kept", (int(found["id"]), str(found["body"]))
         if _same(str(found["body"]), body):
             return "kept", (int(found["id"]), body)
         answer = client.request("PATCH", f"/repos/{repo}/issues/comments/{int(found['id'])}", body={"body": body})
