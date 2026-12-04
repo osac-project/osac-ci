@@ -93,6 +93,10 @@ class OneLook:
         self._inner = inner
         self._seen: dict[str, Response] = {}
 
+    def cached(self, path: str) -> Response | None:
+        """What this look has already read at ``path`` (no parameters), or None: it never asks GitHub."""
+        return self._seen.get(path + "?")
+
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if method != "GET":
             self._seen.clear()

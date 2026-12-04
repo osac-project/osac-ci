@@ -30,7 +30,7 @@ from osac_ci.github.api import check_repo
 from osac_ci.service.flakes import JobIndex, Seen
 
 VERSION = 1
-KINDS = ("jobs", "states", "actions")
+KINDS = ("jobs", "states", "actions", "merges")
 KEPT = 200_000  # keys and last states remembered, oldest forgotten (a forgotten one is recorded once more at most)
 RELOAD_FILES = 2  # the newest files of a repository read back at the first record after a start
 _MONTH = re.compile(r"(?P<year>[0-9]{4})-(?P<month>[0-9]{2})\.jsonl")
@@ -140,9 +140,10 @@ class History:
 
     def _remember(self, record: Mapping[str, Any]) -> None:
         with self._lock:
-            if record.get("kind") == "job":
+            if record.get("kind") in ("job", "merge"):
                 self._keys[str(record.get("key"))] = None
-                self._index(record)
+                if record.get("kind") == "job":
+                    self._index(record)
             elif record.get("kind") == "state":
                 data = record.get("data")
                 if isinstance(data, Mapping):
@@ -163,6 +164,17 @@ class History:
         )  # fmt: skip
 
     # --- records ----------------------------------------------------------------------------------------------------
+
+    def merge(self, repo: str, pr: int, sha: str, key: str, data: Mapping[str, Any]) -> bool:
+        """Record how a pull request was merged, once (``key`` names the pull request and its merge commit). Returns
+        whether it was written now: False when it was already there, or merges are not recorded."""
+        if "merges" not in self._kinds:
+            return False
+        self.load(repo)
+        with self._lock:
+            if key in self._keys:
+                return False
+        return self._write(repo, [self._record(repo, "merge", key, pr, sha, data)]) > 0
 
     def _record(
         self, repo: str, kind: str, key: str, pr: int | None, sha: str, data: Mapping[str, Any]

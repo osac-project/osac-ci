@@ -294,7 +294,7 @@ def test_the_history_settings() -> None:
     base = "webhook_secret_file: /s\napp: {id: '1', key_file: /k, login: b}\nrepos: {o/r: {}}\n"
     assert parse_config(base).history is None
     got = parse_config(base + "history: {path: /data/h}\n").history
-    assert got is not None and got.events == ["jobs", "states", "actions"] and got.keep_months == 18
+    assert got is not None and got.events == ["jobs", "states", "actions", "merges"] and got.keep_months == 18
     for bad in ("history: {path: /h, events: [labels]}", "history: {path: /h, keep_months: 0}", "history: {}"):
         with pytest.raises(ConfigError):
             parse_config(base + bad + "\n")

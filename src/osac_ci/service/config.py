@@ -65,7 +65,7 @@ class HistoryConfig(_Strict):
     """The history log (see history.py). Absent from the configuration: nothing is recorded."""
 
     path: Path  # a directory the service may write: one folder per repository, one file per month
-    events: list[Literal["jobs", "states", "actions"]] = ["jobs", "states", "actions"]  # noqa: RUF012 - copied by pydantic
+    events: list[Literal["jobs", "states", "actions", "merges"]] = ["jobs", "states", "actions", "merges"]  # noqa: RUF012 - copied by pydantic
     keep_months: int = Field(default=18, ge=1)  # older monthly files are deleted when the service starts
 
 

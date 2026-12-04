@@ -26,6 +26,7 @@ from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
 from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
+from osac_ci.service.merges import Merge, read_merge
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import GATE, Policies, apply, read_run, reconcile
@@ -100,6 +101,11 @@ class Seen:
             return True
 
 
+def _label(value: str) -> str:
+    """A value as a Prometheus label: backslash, quote and newline escaped."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 class Service:
     def __init__(
         self,
@@ -118,6 +124,9 @@ class Service:
         self.meter = Meter(clock or time.time)
         self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
         self.events: Counter[str] = Counter()  # what the service logged, by kind: the counters of /metrics
+        self.merges: Counter[tuple[str, str]] = Counter()  # merges seen, by (repository, verdict)
+        self.forced: Counter[tuple[str, str]] = Counter()  # merges past a rule, by (repository, who merged)
+        self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._raw_say = say
         self._now = clock or time.time
         self._policies = policies or Policies()
@@ -187,6 +196,16 @@ class Service:
             "# TYPE autopilot_events_total counter",
         ]  # fmt: skip
         lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
+        lines += ["# TYPE autopilot_merges_total counter"]
+        lines += [
+            f'autopilot_merges_total{{repo="{_label(r)}",verdict="{v}"}} {n}'
+            for (r, v), n in sorted(self.merges.items())
+        ]
+        lines += ["# TYPE autopilot_forced_merges_total counter"]
+        lines += [
+            f'autopilot_forced_merges_total{{repo="{_label(r)}",by="{_label(b)}"}} {n}'
+            for (r, b), n in sorted(self.forced.items())
+        ]
         left = [(o, self.meter.remaining(o)) for o in sorted({r.split("/")[0] for r in self.config.repos})]
         lines += ["# TYPE autopilot_rate_remaining gauge"]
         lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
@@ -358,6 +377,7 @@ class Service:
         plan = self._reconcile(client, repo, int(which), policy, settings, app_id=self.config.app.id)
         with self._lock:
             self._looked[(repo, int(which))] = Looked(started, plan.head_sha, settled(plan))
+        self._note_merge(client, repo, int(which))
         plan, verdicts = self._with_flakes(repo, plan, policy.flakes)
         if self.config.is_dry(repo):
             self._say("plan", dry_run=True, **plan.as_dict())
@@ -438,6 +458,44 @@ class Service:
         )
         plan = replace(plan, checks=checks, comment=plan.comment + extra if plan.comment else "")
         return plan, {f"flake:{v.job}": (v.verdict, v.text()) for v in verdicts}
+
+    def _note_merge(self, client: Any, repo: str, number: int) -> None:
+        """A pull request that is merged: say who merged it and when, and whether a rule was passed (merges.py). It
+        only reads, so it is done also in a dry run; it is recorded once. A failure never stops the look."""
+        try:
+            # The look read the pull request already: what it read is used, and GitHub is not asked for it again.
+            seen = client.cached(f"/repos/{check_repo(repo)}/pulls/{number}")
+            pull = seen.data if seen is not None and 200 <= seen.status < 300 else None
+            merge = read_merge(client, repo, pull) if isinstance(pull, Mapping) and pull.get("merged") else None
+            if merge is None:
+                return
+            first = self._first_time(repo, merge)
+        except GitHubError as exc:
+            self._say("merge-error", repo=repo, pr=number, error=str(exc))
+            return
+        if first:
+            with self._lock:
+                self.merges[(repo, merge.verdict)] += 1
+                if merge.verdict == "forced":
+                    self.forced[(repo, merge.by or "unknown")] += 1
+            self._say("merge", repo=repo, pr=number, sha=merge.sha[:12], **merge.as_data())
+
+    def _first_time(self, repo: str, merge: Merge) -> bool:
+        """Whether this merge is new: it is recorded in the history (which remembers across restarts) or, without one,
+        noted in memory."""
+        if self.history is not None:
+            try:
+                return self.history.merge(repo, merge.number, merge.sha, merge.key, merge.as_data())
+            except Exception as exc:  # noqa: BLE001 - the history is a record: its failure must not stop the look
+                self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+        key = f"{repo}:{merge.key}"
+        with self._lock:
+            if key in self._merged:
+                return False
+            self._merged[key] = None
+            while len(self._merged) > LOOKUPS_KEPT:
+                self._merged.popitem(last=False)
+        return True
 
     def _remember_look(
         self, repo: str, plan: Any, done: Sequence[str], verdicts: Mapping[str, tuple[str, str]] | None = None

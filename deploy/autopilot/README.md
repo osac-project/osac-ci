@@ -50,6 +50,18 @@ cancelled, a check written) with why. `jq` reads it; `osac-ci history --path DIR
 [--since T]` summarises it. A failure to write it is logged (`history-error`) and never stops a look. Old months are
 deleted at start (`keep_months`, 18). Expect about 5 MB a day on a repository the size of osac.
 
+## Merges and force merges
+
+A look at a pull request that is merged records one `merge` entry (events `merges`, on by default; once per pull request
+and merge commit, also across restarts): who merged it (`by`), when (`at`), and a `verdict`: `queue` (the merge queue
+made it), `clean` (every check the base branch requires had passed on the head commit), `forced` (a person merged while a
+required check was missing, failed or still running: `missing` names them) or `unknown` (the rules or checks could not be
+read). It reads only, so it also runs on a repository in `dry_run`, and it asks GitHub for the rules and the checks of
+the head commit only for a merged pull request, once. `/metrics` has `autopilot_merges_total{repo,verdict}` and
+`autopilot_forced_merges_total{repo,by}` (counters since the start of the task: use `increase()`; the history has every
+merge). Not seen: an approval bypassed while every check passed (a ruleset bypass in GitHub's rule insights; reading it
+needs the app to have read access to the repository's administration).
+
 ## The panel comment
 
 `comment: true` on a repository (`repos: {owner/name: {comment: true}}`) makes the service keep one comment on each open
