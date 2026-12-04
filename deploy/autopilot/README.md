@@ -64,6 +64,22 @@ they are gauges on purpose (a counter that starts at 1 reads 0 in `increase()`).
 every check passed (a ruleset bypass in GitHub's rule insights; reading it needs the app to have read access to the
 repository's administration).
 
+## What is kept for the features not built yet
+
+Before the service starts suites on a request, authorizes a commit, switches auto-merge on or guards the merge queue,
+it keeps the facts those need (events `observations`, on by default; nothing is written to GitHub). Every delivery is
+read, also the ones the service ignores, and each becomes one record in the history, once, also across restarts, and a
+log line of the same kind:
+
+- `request`: a `/test` comment (who, the suites, GitHub's `author_association`), the `/ok-to-test` comment of a person
+  (bots' boilerplate is not kept), and a box ticked on the comment of a bot (the control comment): who and which suite.
+- `pr-event`: `auto_merge_enabled`, `auto_merge_disabled`, `enqueued` and `dequeued` (with GitHub's reason), by whom, when.
+
+Each `merge` record also carries what the gate, CI and E2E last said about the head commit (`gate`, `ci`, `e2e`), and
+`/metrics` has `autopilot_merges_by_gate{repo,verdict,gate,window="30d"}`: the evidence that the gate agrees with what
+was merged (a `forced` merge with gate `failed` is a person overruling it; `unrecorded` is a merge the service never
+looked at before). `jq` reads them: `jq -c 'select(.kind=="request")' <path>/<owner>__<repo>/*.jsonl`.
+
 ## The panel comment
 
 `comment: true` on a repository (`repos: {owner/name: {comment: true}}`) makes the service keep one comment on each open

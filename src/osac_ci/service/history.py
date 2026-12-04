@@ -31,7 +31,7 @@ from osac_ci.service.flakes import JobIndex, Seen
 from osac_ci.service.merges import Merged, MergeLog
 
 VERSION = 1
-KINDS = ("jobs", "states", "actions", "merges")
+KINDS = ("jobs", "states", "actions", "merges", "observations")
 KEPT = 200_000  # keys and last states remembered, oldest forgotten (a forgotten one is recorded once more at most)
 RELOAD_FILES = 2  # the newest files of a repository read back at the first record after a start
 _MONTH = re.compile(r"(?P<year>[0-9]{4})-(?P<month>[0-9]{2})\.jsonl")
@@ -142,7 +142,7 @@ class History:
 
     def _remember(self, record: Mapping[str, Any]) -> None:
         with self._lock:
-            if record.get("kind") in ("job", "merge"):
+            if record.get("kind") in ("job", "merge", "request", "pr-event"):
                 self._keys[str(record.get("key"))] = None
                 if record.get("kind") == "job":
                     self._index(record)
@@ -173,6 +173,7 @@ class History:
                     tuple(str(m) for m in missing) if isinstance(missing, list) else (),
                     str(record.get("sha") or ""),
                     rev if isinstance(rev, int) else 0,
+                    str(data.get("gate") or ""),
                 )
             )
 
@@ -188,6 +189,21 @@ class History:
         )  # fmt: skip
 
     # --- records ----------------------------------------------------------------------------------------------------
+
+    def last_state(self, scope: str, pr: int | None, sha: str, field: str) -> str:
+        """The last value recorded for a state of a pull request at a commit ("" when there is none)."""
+        with self._lock:
+            return self._last.get(f"state:{scope}:{pr}:{sha}:{field}", "")
+
+    def observe(self, repo: str, kind: str, pr: int, sha: str, key: str, data: Mapping[str, Any]) -> bool:
+        """Record something seen around a pull request (observe.py), once. Returns whether it was written now."""
+        if "observations" not in self._kinds:
+            return False
+        self.load(repo)
+        with self._lock:
+            if key in self._keys:
+                return False
+        return self._write(repo, [self._record(repo, kind, key, pr, sha, data)]) > 0
 
     def merge(self, repo: str, pr: int, sha: str, key: str, data: Mapping[str, Any]) -> bool:
         """Record how a pull request was merged, once (``key`` names the pull request and its merge commit). Returns

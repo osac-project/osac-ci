@@ -146,6 +146,7 @@ class Merged:
     missing: tuple[str, ...] = ()
     sha: str = ""  # the merge commit
     rev: int = 0  # the revision of the rules that gave the verdict (0: before they were numbered)
+    gate: str = ""  # what the gate (CI Autopilot) last said about the head commit: "" when the service had no word
 
 
 class MergeLog:
@@ -180,6 +181,11 @@ class MergeLog:
         with self._lock:
             self._rows = [r for r in self._rows if r.at >= now - KEPT_DAYS * 86400]
             return sorted((r for r in self._rows if r.at >= now - seconds), key=lambda r: r.at)
+
+    def by_gate(self, now: float, seconds: float) -> Counter[tuple[str, str, str]]:
+        """The merges of the last ``seconds`` by (repository, verdict, what the gate said): the evidence that the gate
+        and the merges agree."""
+        return Counter((r.repo, r.verdict, r.gate or "unrecorded") for r in self.since(now, seconds))
 
     def forced(self, now: float, seconds: float) -> list[Merged]:
         return [r for r in self.since(now, seconds) if r.verdict == FORCED]

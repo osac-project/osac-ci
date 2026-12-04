@@ -28,6 +28,7 @@ from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
 from osac_ci.service.merges import REV, VERDICTS, Merge, Merged, MergeLog, read_merge
 from osac_ci.service.meter import Meter, Metered
+from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import GATE, Policies, apply, read_run, reconcile
 from osac_ci.service.replay import AppOnly, replay_in_passes
@@ -235,6 +236,10 @@ class Service:
                     lines.append(
                         f'autopilot_merges_recent{{repo="{_label(repo)}",verdict="{verdict}",window="{name}"}} {n}'
                     )
+        lines.append("# TYPE autopilot_merges_by_gate gauge")
+        for (repo, verdict, gate), n in sorted(log.by_gate(now, 30 * 86400.0).items()):
+            labels = f'repo="{_label(repo)}",verdict="{verdict}",gate="{_label(gate)}",window="30d"'
+            lines.append(f"autopilot_merges_by_gate{{{labels}}} {n}")
         lines.append("# TYPE autopilot_forced_merge_timestamp_seconds gauge")
         for merged in log.forced(now, 30 * 86400.0):
             labels = f'repo="{_label(merged.repo)}",pr="{merged.pr}",by="{_label(merged.by or "unknown")}"'
@@ -265,6 +270,7 @@ class Service:
             return 400
         if not isinstance(payload, Mapping):
             return 400
+        self._observe(event, payload)
         # A job that is queued or starts changes nothing the service decides on (what ends does), and a pull request
         # with six jobs sends about twenty such events.
         if self._not_worth_a_look(event, payload):
@@ -278,6 +284,21 @@ class Service:
         self._say("queued", event=event, action=payload.get("action"), delivery=delivery, repo=target.repo,
                   prs=list(target.numbers), sha=target.head_sha[:12])  # fmt: skip
         return 202
+
+    def _observe(self, event: str, payload: Mapping[str, Any]) -> None:
+        """Keep what a delivery says about requests and auto-merge and the queue (observe.py), whatever the service does
+        with the delivery. It only records; a failure never changes the answer to GitHub."""
+        try:
+            for seen in observations(event, payload):
+                if seen.repo not in self.config.repos:
+                    continue
+                if self.history is not None and not self.history.observe(
+                    seen.repo, seen.kind, seen.pr, seen.sha, seen.key, seen.data
+                ):
+                    continue
+                self._say(seen.kind, repo=seen.repo, pr=seen.pr, at=seen.at, **seen.data)
+        except Exception as exc:  # noqa: BLE001 - an observation is a record, not a dependency
+            self._say("observe-error", event=event, error=f"{type(exc).__name__}: {exc}")
 
     def _not_worth_a_look(self, event: str, payload: Mapping[str, Any]) -> bool:
         """A job or check that starts (or, for a plain CI run, a job that succeeds) decides nothing: what follows from
@@ -502,7 +523,8 @@ class Service:
             merge = read_merge(client, repo, pull) if isinstance(pull, Mapping) and pull.get("merged") else None
             if merge is None:
                 return
-            first = self._first_time(repo, merge)
+            states = self._states_at_merge(repo, merge)
+            first = self._first_time(repo, merge, states)
         except GitHubError as exc:
             self._say("merge-error", repo=repo, pr=number, error=str(exc))
             return
@@ -510,16 +532,37 @@ class Service:
             if self.history is None:  # with a history it is in the log already, as it was written
                 at = epoch(merge.at) or self._now()
                 self._own_merges.add(
-                    Merged(at, repo, merge.verdict, merge.by, merge.number, merge.missing, merge.sha, REV)
+                    Merged(
+                        at,
+                        repo,
+                        merge.verdict,
+                        merge.by,
+                        merge.number,
+                        merge.missing,
+                        merge.sha,
+                        REV,
+                        states.get("gate", ""),
+                    )  # fmt: skip
                 )
-            self._say("merge", repo=repo, pr=number, sha=merge.sha[:12], **merge.as_data())
+            self._say("merge", repo=repo, pr=number, sha=merge.sha[:12], **merge.as_data(), **states)
 
-    def _first_time(self, repo: str, merge: Merge) -> bool:
+    def _states_at_merge(self, repo: str, merge: Merge) -> dict[str, str]:
+        """What the service last said about the head commit before it was merged: the gate, CI and E2E. It is the
+        evidence that the gate agrees with what happened (a merge past a gate that said failed, or a gate that said
+        passed on a commit that was not merged). Empty when the service never looked at that commit."""
+        if self.history is None:
+            return {}
+        self.history.load(repo)
+        found = {f: self.history.last_state("pr", merge.number, merge.head, f) for f in ("gate", "ci", "e2e")}
+        return {field: value for field, value in found.items() if value}
+
+    def _first_time(self, repo: str, merge: Merge, states: Mapping[str, str] | None = None) -> bool:
         """Whether this merge is new: it is recorded in the history (which remembers across restarts) or, without one,
         noted in memory."""
         if self.history is not None:
             try:
-                return self.history.merge(repo, merge.number, merge.sha, merge.key, merge.as_data())
+                data = {**merge.as_data(), **(states or {})}
+                return self.history.merge(repo, merge.number, merge.sha, merge.key, data)
             except Exception as exc:  # noqa: BLE001 - the history is a record: its failure must not stop the look
                 self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
         key = f"{repo}:{merge.key}"
