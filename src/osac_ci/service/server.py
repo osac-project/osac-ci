@@ -152,15 +152,19 @@ class Service:
                 self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
 
     def health(self) -> tuple[bool, dict[str, Any]]:
-        """Whether the service is doing its work. It is not when a look has gone on, or a pull request has waited for
-        one, longer than ``stuck_seconds`` (the workers are stuck), or the sweep has not ended for several rounds."""
+        """Whether the service is doing its work. It is not when a look has gone on longer than ``stuck_seconds`` (a
+        worker is stuck), or a pull request has waited that long and no look has ended in that time either (no worker
+        is working: a long queue after a start is work, not a fault), or the sweep has not ended for several rounds."""
         limit = float(self.config.stuck_seconds)
-        wait, busy = self.dirty.oldest_wait(), self.dirty.longest_busy()
+        wait, busy, quiet = self.dirty.oldest_wait(), self.dirty.longest_busy(), self.dirty.quiet_for()
         swept = self._now() - self._swept
         why = [
             text
             for text, bad in (
-                (f"a pull request has waited {wait:.0f}s for a look", wait > limit),
+                (
+                    f"a pull request has waited {wait:.0f}s for a look and none has ended for {quiet:.0f}s",
+                    wait > limit and quiet > limit,
+                ),
                 (f"a look has gone on for {busy:.0f}s", busy > limit),
                 (f"the sweep has not ended for {swept:.0f}s", swept > 3 * self.config.sweep_seconds + limit),
             )

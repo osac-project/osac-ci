@@ -30,6 +30,7 @@ class Dirty(Generic[K]):
         self._busy: set[K] = set()
         self._busy_since: dict[K, float] = {}
         self._again: dict[K, float] = {}  # keys marked while a worker held them, and when they are due
+        self._progress = clock()  # when a look last ended, or the start: a queue that is long is not one that is stuck
         self._closed = False
         self._cond = threading.Condition()
 
@@ -66,6 +67,7 @@ class Dirty(Generic[K]):
 
     def done(self, key: K) -> None:
         with self._cond:
+            self._progress = self._clock()
             self._busy.discard(key)
             self._busy_since.pop(key, None)
             if key in self._again:
@@ -85,6 +87,12 @@ class Dirty(Generic[K]):
             now = self._clock()
             due = [d for d in self._due.values() if d <= now]
             return now - min(due) if due else 0.0
+
+    def quiet_for(self) -> float:
+        """How long since a look last ended (since the start when none has): the workers are alive while it is short,
+        however many keys wait."""
+        with self._cond:
+            return self._clock() - self._progress
 
     def longest_busy(self) -> float:
         """How long the look that has gone on longest has been going: a look is seconds, so minutes means stuck."""

@@ -81,7 +81,30 @@ def test_a_pull_request_that_waits_for_a_worker_for_minutes_makes_it_unhealthy()
     clock.advance(301)
     world.service._swept = clock.now
     ok, state = world.service.health()
-    assert not ok and any("has waited 301s for a look" in w for w in state["why"])
+    assert not ok and any("has waited 301s for a look and none has ended for 301s" in w for w in state["why"])
+
+
+def test_a_long_queue_that_the_workers_are_working_through_is_not_stuck() -> None:
+    """After a start the pull requests of the last day are all due at once: the oldest waits many minutes while the
+    workers go through them. The load balancer must not replace a task for that, or it never gets through them."""
+    world = World()
+    clock = world.clock
+    dirty = world.service.dirty
+    dirty._clock = clock
+    for number in range(100):
+        dirty.mark(("pr", "o/r", number))
+    for _ in range(40):  # a look ends every 10 s: 400 s, longer than the limit, and the oldest still waits
+        key = dirty.take(0)
+        assert key is not None
+        clock.advance(10)
+        dirty.done(key)
+        world.service._swept = clock.now
+    ok, state = world.service.health()
+    assert ok and state["pending"] == 60 and state["oldest_wait"] > 300, state
+    clock.advance(301)  # the workers stop ending looks: now it is stuck
+    world.service._swept = clock.now
+    ok, state = world.service.health()
+    assert not ok and any("none has ended for 301s" in w for w in state["why"])
 
 
 def test_a_sweep_that_has_not_ended_for_several_rounds_makes_it_unhealthy() -> None:
