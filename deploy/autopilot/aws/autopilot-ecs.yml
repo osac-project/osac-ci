@@ -463,6 +463,15 @@ Resources:
       TaskDefinition: !Ref TaskDefinition
       DesiredCount: !Ref DesiredCount
       LaunchType: FARGATE
+      # The tasks carry the tags of the service (Fargate is the biggest line of the bill). CloudFormation puts its own
+      # system tags (the stack name) on most resources but not on an ECS service, so without these the task cannot be
+      # told from the rest of the account in Cost Explorer. `Name` is a cost allocation tag that is active in the
+      # account; `Project` can be filtered once the billing account activates it.
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+      Tags:
+        - {Key: Name, Value: !Ref "AWS::StackName"}
+        - {Key: Project, Value: osac-ci-autopilot}
       HealthCheckGracePeriodSeconds: 60
       DeploymentConfiguration:
         MinimumHealthyPercent: 100

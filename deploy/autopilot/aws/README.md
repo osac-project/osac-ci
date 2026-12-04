@@ -38,3 +38,14 @@ One task (`DesiredCount` 0 or 1): two would both act on every pull request. Two 
 built yet; until then a failed task is replaced in about a minute.
 
 Delete the stack to remove everything but the secrets, the image and the log group's data.
+
+## Cost
+
+About $51 a month (an estimate from list prices): the Fargate task $18, the load balancer $16.4, three public IPv4
+addresses $11, GitHub traffic out about $2, the rest (metrics, alarms, secrets, logs, ECR) about $3.5. S3 is not used.
+The service is tagged `Name=<stack name>` (a cost allocation tag that is active in the account) and
+`Project=osac-ci-autopilot`, and its tasks inherit them (`PropagateTags: SERVICE`), because CloudFormation does not put
+its system tags on an ECS service. Deploy with `--tags Project=osac-ci-autopilot` so the other resources carry the
+project too. In Cost Explorer filter by tag `Name` = the stack name for the Fargate task; `Project` appears once the
+billing account activates it as a cost allocation tag. Tags reach a task when it is launched, so they show from the
+first deploy that replaces it.
