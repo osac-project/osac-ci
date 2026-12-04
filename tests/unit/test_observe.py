@@ -176,6 +176,6 @@ def test_a_request_or_a_queue_event_is_not_taken_for_a_merge(tmp_path: Path) -> 
     deliver(made, "issue_comment", comment("/test vmaas"), "d2")
     again, _ = service(tmp_path, Api([]), {})
     assert again.history is not None and again.history.load("o/r") >= 2
-    assert again.history.merge_log.since(1e12, 1e13) == [] and again.history.merge_log.judged_before(1e12, 9) == []
+    assert again.history.merge_log._rows == [], "the requests and queue events are read back, and none is a merge"
     assert "autopilot_merges_by_gate{" not in again.metrics(), "nothing was merged: no row, not even a blank one"
-    assert made.history is not None and made.history.merge_log.by_gate(1e12, 1e13) == {}
+    assert made.history is not None and made.history.merge_log._rows == [], "nor in the task that wrote them"
