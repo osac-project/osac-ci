@@ -221,6 +221,8 @@ class Gh:
                      for s in self.entries]  # fmt: skip
             return Response(200, {"data": {"repository": {"mergeQueue": {"entries": {"nodes": nodes}}}}}, {})
         if method == "GET" and path.startswith("/repos/o/r/actions/runs/"):
+            if int(path.rsplit("/", 1)[1]) not in self.runs:  # GitHub deleted it
+                return Response(404, {"message": "Not Found"}, {})
             return Response(200, self.runs[int(path.rsplit("/", 1)[1])], {})
         raise AssertionError(f"unexpected {method} {path}")
 
@@ -809,6 +811,14 @@ def test_a_job_of_the_e2e_run_is_traced_to_its_pull_request_by_the_run_name(said
     assert service.dirty.take(0) == ("pr", "o/r", 9), "by its name"
     assert service.dirty.take(0) == ("sha", "o/r", SHA), "another run: by its commit"
     assert service.dirty.take(0.01) is None
+
+
+def test_a_look_for_a_run_that_github_deleted_ends_quietly(said: list[dict[str, Any]]) -> None:
+    service = make(said, Gh([]))
+    service.handle(("run", "o/r", 999))  # the workflow_job event named a run that is gone
+    assert said[-1] == {**said[-1], "kind": "found", "gone": True}
+    assert not any(e["kind"] == "error" for e in said)
+    assert service.dirty.take(0.01) is None, "nothing to look at"
 
 
 # the writer: an allowlist, and check runs put in their state -------------------------------------------------------

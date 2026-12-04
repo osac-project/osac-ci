@@ -28,7 +28,7 @@ from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
-from osac_ci.service.reconcile import GATE, Policies, apply, reconcile
+from osac_ci.service.reconcile import GATE, Policies, apply, read_run, reconcile
 from osac_ci.service.replay import AppOnly, replay_in_passes
 from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
@@ -306,7 +306,10 @@ class Service:
         if self._held_back(key, urgent):
             return
         if kind == "run":
-            run = get(self._clients.client_for(repo), f"/repos/{check_repo(repo)}/actions/runs/{int(which)}")
+            run = read_run(self._clients.client_for(repo), repo, int(which))
+            if run is None:  # GitHub deleted it (the entry went away): there is nothing of it to look at
+                self._say("found", repo=repo, run=int(which), gone=True)
+                return
             name = str(run.get("display_title") or "")
             queued, title = QUEUE_RUN.fullmatch(name), RUN_TITLE.fullmatch(name)
             found: Key | None = None
