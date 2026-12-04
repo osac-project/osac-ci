@@ -132,6 +132,42 @@ class Plan:
 
 ACTIONS_APP_ID = "15368"  # GitHub Actions: the app of the check runs that are the jobs of a workflow run
 _RUN_OF_JOB = re.compile(r"/actions/runs/(?P<id>[0-9]+)/")
+GITHUB_FAILING = frozenset({500, 502, 503, 504})  # GitHub failing to answer, not saying no
+
+
+def read_run(client: GitHubClient, repo: str, run_id: int) -> Mapping[str, Any] | None:
+    """A workflow run by its id, or ``None`` when it is gone (GitHub deletes the runs of a merge queue entry that went
+    away, while the check runs of the commit still name them)."""
+    answer = client.request("GET", f"/repos/{check_repo(repo)}/actions/runs/{int(run_id)}")
+    if answer.status == 404:
+        return None
+    if not 200 <= answer.status < 300 or not isinstance(answer.data, Mapping):
+        raise GitHubError(answer.status, f"GET /repos/{repo}/actions/runs/{int(run_id)}")
+    return answer.data
+
+
+def run_jobs(client: GitHubClient, repo: str, sha: str, run_id: int) -> list[Mapping[str, Any]]:
+    """The latest jobs of a run. When GitHub fails to answer for the run's jobs (some runs get a 502 on every try), the
+    same jobs are read as the check runs of GitHub Actions on the commit that name the run: they carry the name, status,
+    conclusion and link of each job, which is all the state needs (no steps)."""
+    repo = check_repo(repo)
+    try:
+        return list(
+            paginate(client, f"/repos/{repo}/actions/runs/{int(run_id)}/jobs", key="jobs", params={"filter": "latest"})
+        )
+    except GitHubError as exc:
+        if exc.status not in GITHUB_FAILING or not sha:
+            raise
+    checks = paginate(
+        client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
+        params={"app_id": ACTIONS_APP_ID, "filter": "latest"},
+    )  # fmt: skip
+    return [
+        c
+        for c in checks
+        if (found := _RUN_OF_JOB.search(str(c.get("html_url") or c.get("details_url") or "")))
+        and int(found["id"]) == int(run_id)
+    ]
 
 
 def ci_runs(
@@ -149,20 +185,7 @@ def ci_runs(
     runs = [r for r in listed if r.get("event") in ("pull_request", "merge_group") and isinstance(r.get("id"), int)]
     if runs:
         runs.sort(key=lambda r: int(r["id"]), reverse=True)
-        return [
-            (
-                r,
-                list(
-                    paginate(
-                        client,
-                        f"/repos/{repo}/actions/runs/{int(r['id'])}/jobs",
-                        key="jobs",
-                        params={"filter": "latest"},
-                    )
-                ),
-            )
-            for r in runs[:1]
-        ]
+        return [(r, run_jobs(client, repo, sha, int(r["id"]))) for r in runs[:1]]
     checks = paginate(client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
                       params={"app_id": ACTIONS_APP_ID, "filter": "latest"})  # fmt: skip
     by_run: dict[int, list[Mapping[str, Any]]] = {}
@@ -172,9 +195,9 @@ def ci_runs(
             by_run.setdefault(int(found["id"]), []).append(check)
     out: list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]] = []
     for run_id in sorted(by_run, reverse=True):
-        run = get(client, f"/repos/{repo}/actions/runs/{run_id}")
+        run = read_run(client, repo, run_id)  # None: the run is gone, and so is what it said
         if (
-            isinstance(run, Mapping)
+            run is not None
             and str(run.get("path") or "").endswith(f"/{workflow}")
             and run.get("event") in ("pull_request", "merge_group")
         ):
@@ -325,8 +348,8 @@ def _run_from_checks(client: GitHubClient, repo: str, workflow: str, named: Call
         if found:
             by_run.setdefault(int(found["id"]), []).append(check)
     for run_id in sorted(by_run, reverse=True)[: RUNS_LOOKED_AT * 2]:
-        run = get(client, f"/repos/{repo}/actions/runs/{run_id}")
-        if not isinstance(run, Mapping) or not named(str(run.get("display_title") or "")):
+        run = read_run(client, repo, run_id)
+        if run is None or not named(str(run.get("display_title") or "")):
             continue
         if run.get("event") != "workflow_dispatch" or not str(run.get("path") or "").endswith(f"/{workflow}"):
             continue
@@ -366,11 +389,7 @@ def find_run(
     newest_first = sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]
     first: E2eRun | None = None
     for run in newest_first:
-        listed = list(
-            paginate(
-                client, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs", params={"filter": "latest"}
-            )
-        )
+        listed = run_jobs(client, repo, str(run.get("head_sha") or ""), int(run["id"]))
         jobs = {
             str(j.get("name") or ""): (
                 str(j.get("status") or ""),

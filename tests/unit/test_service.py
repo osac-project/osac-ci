@@ -532,6 +532,87 @@ def test_the_ci_state_is_read_from_the_jobs_of_the_newest_run_of_the_commit() ->
     assert reconcile.ci_state(RunsApi(unfinished, {5: [job("lint")]}), "o/r", SHA, "ci.yml").state == "running"  # type: ignore[arg-type]
 
 
+class ShakyApi(RunsApi):
+    """The same API, with runs whose jobs GitHub fails to answer for and runs it has deleted."""
+
+    def __init__(self, runs: list[dict[str, Any]], jobs: dict[int, list[dict[str, Any]]]) -> None:
+        super().__init__(runs, jobs)
+        self.jobs_status: dict[int, int] = {}  # run id -> the status its jobs get
+        self.gone: set[int] = set()  # runs that answer 404
+        self.checks_status = 200
+        self.asked: list[str] = []
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        self.asked.append(path)
+        tail = path.rsplit("/", 1)[1]
+        if path.endswith("/jobs") and int(path.split("/")[-2]) in self.jobs_status:
+            return Response(self.jobs_status[int(path.split("/")[-2])], {"message": "Server Error"}, {})
+        if path.startswith("/repos/o/r/actions/runs/") and tail.isdigit() and int(tail) in self.gone:
+            return Response(404, {"message": "Not Found"}, {})
+        if path.endswith("/check-runs") and self.checks_status != 200:
+            return Response(self.checks_status, {"message": "Server Error"}, {})
+        return super().request(method, path, params=params, body=body)
+
+
+def check_of_run(
+    run_id: int, name: str, conclusion: str | None = "success", status: str = "completed"
+) -> dict[str, Any]:
+    link = f"https://github.com/o/r/actions/runs/{run_id}/job/{run_id}{len(name)}"
+    return {"name": name, "status": status, "conclusion": conclusion, "html_url": link}
+
+
+def test_a_run_whose_jobs_github_cannot_answer_is_read_from_the_check_runs_of_the_commit() -> None:
+    runs = [{"id": 2, "event": "pull_request", "status": "in_progress"}]
+    api = ShakyApi(runs, {})
+    api.jobs_status[2] = 502
+    api.checks = [
+        check_of_run(2, "lint"),
+        check_of_run(2, "unit", "failure"),
+        check_of_run(2, "ui", None, "in_progress"),
+        check_of_run(1, "lint", "failure"),  # a job of another run of the commit: not this run's
+    ]
+    state = reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+    assert (state.state, state.run_id, state.passed, state.failed, state.running) == (
+        "failed",
+        2,
+        1,
+        ("unit",),
+        ("ui",),
+    )
+    api.checks_status = 502
+    with pytest.raises(GitHubError) as caught:
+        reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+    assert caught.value.status == 502, "when the check runs fail too the look fails, as it did"
+
+
+def test_a_refusal_of_the_jobs_is_not_taken_for_github_failing() -> None:
+    api = ShakyApi([{"id": 2, "event": "pull_request", "status": "completed"}], {})
+    api.jobs_status[2] = 403
+    api.checks = [check_of_run(2, "lint")]
+    with pytest.raises(GitHubError) as caught:
+        reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+    assert caught.value.status == 403
+    assert not any(path.endswith("/check-runs") for path in api.asked), "a 403 is not worked around"
+
+
+def test_a_run_that_github_deleted_is_not_an_error_and_is_left_out() -> None:
+    api = ShakyApi([], {})
+    api.checks = [check_of_run(7, "lint"), check_of_run(8, "unit", "failure")]
+    api.by_id = {7: {"id": 7, "path": ".github/workflows/ci.yml", "event": "merge_group", "status": "completed"}}
+    api.gone.add(8)  # the newest run of the commit is gone: the older one is what is left to read
+    state = reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+    assert (state.state, state.run_id) == ("passed", 7)
+    api.gone.add(7)
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none", "nothing left of the entry's runs"  # type: ignore[arg-type]
+
+
+def test_a_run_that_cannot_be_read_for_another_reason_is_an_error() -> None:
+    api = ShakyApi([], {})
+    api.request = lambda *a, **k: Response(500, {}, {})  # type: ignore[method-assign,assignment]
+    with pytest.raises(GitHubError):
+        reconcile.read_run(api, "o/r", 7)  # type: ignore[arg-type]
+
+
 def inputs(lines: tuple[CheckRun, ...] = (), state: str = "open", draft: bool = False) -> Inputs:
     return Inputs(number=7, head_sha=SHA, author="dev", state=state, draft=draft, reviews=(), check_runs=lines,
                   changed_files=("a.go",), changed_files_known=True, cheap=(), suites=(), filters={})  # fmt: skip
@@ -873,6 +954,26 @@ def test_once_there_is_a_run_its_jobs_are_the_truth(policy: Any) -> None:
 def test_the_state_of_an_e2e_run(jobs: list[dict[str, Any]], status: str, expected: str) -> None:
     run = reconcile.E2eRun(1, status, "", "", {j["name"]: (j["status"], j["conclusion"] or "", "") for j in jobs})
     assert reconcile.run_state(run)[0] == expected
+
+
+def test_an_e2e_run_whose_jobs_github_cannot_answer_is_read_from_the_check_runs_of_its_commit() -> None:
+    head = "e" * 40
+
+    class Shaky:
+        def request(
+            self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None
+        ) -> Response:
+            if path == "/repos/o/r/actions/workflows/e2e.yml/runs":
+                runs = [{"id": 90, "display_title": "Autopilot E2E · #7", "status": "in_progress", "head_sha": head}]
+                return Response(200, {"workflow_runs": runs}, {})
+            if path == "/repos/o/r/actions/runs/90/jobs":
+                return Response(502, {}, {})
+            assert path == f"/repos/o/r/commits/{head}/check-runs", path
+            return Response(200, {"check_runs": [check_of_run(90, "alpha"), check_of_run(91, "beta", "failure")]}, {})
+
+    found = reconcile.find_run(Shaky(), "o/r", "e2e.yml", lambda title: "#7" in title)  # type: ignore[arg-type]
+    assert found is not None and found.id == 90
+    assert list(found.jobs) == ["alpha"], "the jobs of this run only"
 
 
 def test_a_closed_pull_request_gets_nothing(policy: Any) -> None:
