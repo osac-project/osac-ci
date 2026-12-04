@@ -547,13 +547,21 @@ class Service:
             self._say("merge", repo=repo, pr=number, sha=merge.sha[:12], **merge.as_data(), **states)
 
     def _states_at_merge(self, repo: str, merge: Merge) -> dict[str, str]:
-        """What the service last said about the head commit before it was merged: the gate, CI and E2E. It is the
-        evidence that the gate agrees with what happened (a merge past a gate that said failed, or a gate that said
-        passed on a commit that was not merged). Empty when the service never looked at that commit."""
+        """What the service last said before the merge: the gate, CI and E2E. It is the evidence that the gate agrees
+        with what happened (a merge past a gate that said failed, or a gate that said passed on a commit that was not
+        merged). A merge the queue made was tested as a queue entry, on the merge commit itself, so it is the entry's
+        word that counts; any other merge is judged by the head commit of the pull request. Empty when the service
+        never looked at that commit."""
         if self.history is None:
             return {}
         self.history.load(repo)
-        found = {f: self.history.last_state("pr", merge.number, merge.head, f) for f in ("gate", "ci", "e2e")}
+        fields = ("gate", "ci", "e2e")
+        if merge.verdict == "queue":
+            for number in (merge.number, None):  # an entry is recorded with the pull request it is of, or with none
+                entry = {f: self.history.last_state("entry", number, merge.sha, f) for f in fields}
+                if any(entry.values()):
+                    return {**{f: v for f, v in entry.items() if v}, "gate_of": "entry"}
+        found = {f: self.history.last_state("pr", merge.number, merge.head, f) for f in fields}
         return {field: value for field, value in found.items() if value}
 
     def _first_time(self, repo: str, merge: Merge, states: Mapping[str, str] | None = None) -> bool:

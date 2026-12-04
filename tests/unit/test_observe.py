@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from test_merges import Api, pull, service
+from test_merges import MERGE_SHA, Api, pull, service
 
 from osac_ci.service import observe
 
@@ -179,3 +179,29 @@ def test_a_request_or_a_queue_event_is_not_taken_for_a_merge(tmp_path: Path) -> 
     assert again.history.merge_log._rows == [], "the requests and queue events are read back, and none is a merge"
     assert "autopilot_merges_by_gate{" not in again.metrics(), "nothing was merged: no row, not even a blank one"
     assert made.history is not None and made.history.merge_log._rows == [], "nor in the task that wrote them"
+
+
+def test_a_queue_merge_says_what_the_gate_said_of_its_queue_entry_not_of_the_head_commit(tmp_path: Path) -> None:
+    """The queue runs its own E2E on its own commit, so the head commit of the pull request is still waiting for one."""
+    for recorded_with in (7, None):
+        folder = tmp_path / str(recorded_with)
+        api = Api(["unit"], {})
+        api.queue_run = True
+        made, _ = service(folder, api, {7: pull(by="adriengentil")})
+        assert made.history is not None
+        made.history.look("o/r", "pr", 7, "a" * 40, {"gate": ("pending", "waiting for E2E"), "e2e": ("pending", "")})
+        made.history.look("o/r", "entry", recorded_with, MERGE_SHA, {"gate": ("passed", ""), "e2e": ("passed", "")})
+        made.handle(("pr", "o/r", 7))
+        records = [json.loads(line) for f in folder.rglob("*.jsonl") for line in f.read_text().splitlines()]
+        [merged] = [r for r in records if r["kind"] == "merge"]
+        assert merged["data"]["verdict"] == "queue" and merged["data"]["gate"] == "passed", recorded_with
+        assert merged["data"]["gate_of"] == "entry"
+    api = Api(["unit"], {"unit": ("completed", "success")})
+    direct, _ = service(tmp_path / "direct", api, {7: pull()})
+    assert direct.history is not None
+    direct.history.look("o/r", "pr", 7, "a" * 40, {"gate": ("passed", "")})
+    direct.history.look("o/r", "entry", 7, MERGE_SHA, {"gate": ("failed", "")})  # not a queue merge: not looked at
+    direct.handle(("pr", "o/r", 7))
+    records = [json.loads(line) for f in (tmp_path / "direct").rglob("*.jsonl") for line in f.read_text().splitlines()]
+    [merged] = [r for r in records if r["kind"] == "merge"]
+    assert merged["data"]["gate"] == "passed" and "gate_of" not in merged["data"]

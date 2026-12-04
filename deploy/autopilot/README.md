@@ -75,7 +75,7 @@ log line of the same kind:
   (bots' boilerplate is not kept), and a box ticked on the comment of a bot (the control comment): who and which suite.
 - `pr-event`: `auto_merge_enabled`, `auto_merge_disabled`, `enqueued` and `dequeued` (with GitHub's reason), by whom, when.
 
-Each `merge` record also carries what the gate, CI and E2E last said about the head commit (`gate`, `ci`, `e2e`), and
+Each `merge` record also carries what the gate, CI and E2E last said (`gate`, `ci`, `e2e`): about the head commit, or for a merge the queue made (it was tested as a queue entry, on the merge commit) about that entry, with `gate_of: entry`, and
 `/metrics` has `autopilot_merges_by_gate{repo,verdict,gate,window="30d"}`: the evidence that the gate agrees with what
 was merged (a `forced` merge with gate `failed` is a person overruling it; `unrecorded` is a merge the service never
 looked at before). `jq` reads them: `jq -c 'select(.kind=="request")' <path>/<owner>__<repo>/*.jsonl`.
