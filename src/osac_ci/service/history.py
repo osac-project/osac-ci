@@ -146,7 +146,7 @@ class History:
                 self._keys[str(record.get("key"))] = None
                 if record.get("kind") == "job":
                     self._index(record)
-                else:
+                elif record.get("kind") == "merge":  # a request or a queue event is kept, but is no merge
                     self._merge(record)
             elif record.get("kind") == "state":
                 data = record.get("data")

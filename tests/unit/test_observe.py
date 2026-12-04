@@ -166,3 +166,16 @@ def test_a_merge_the_service_never_looked_at_before_says_so_in_the_numbers(tmp_p
     made, _ = service(tmp_path, Api(["unit"], {"unit": ("completed", "success")}), {7: pull()})
     made.handle(("pr", "o/r", 7))
     assert 'autopilot_merges_by_gate{repo="o/r",verdict="clean",gate="unrecorded",window="30d"} 1' in made.metrics()
+
+
+def test_a_request_or_a_queue_event_is_not_taken_for_a_merge(tmp_path: Path) -> None:
+    """They are kept next to the merges in the same files, and read back with them: only a merge counts as one."""
+    made, _ = service(tmp_path, Api([]), {})
+    made._secret = b"s3cret"
+    deliver(made, "pull_request", pull_request("enqueued"), "d1")
+    deliver(made, "issue_comment", comment("/test vmaas"), "d2")
+    again, _ = service(tmp_path, Api([]), {})
+    assert again.history is not None and again.history.load("o/r") >= 2
+    assert again.history.merge_log.since(1e12, 1e13) == [] and again.history.merge_log.judged_before(1e12, 9) == []
+    assert "autopilot_merges_by_gate{" not in again.metrics(), "nothing was merged: no row, not even a blank one"
+    assert made.history is not None and made.history.merge_log.by_gate(1e12, 1e13) == {}
