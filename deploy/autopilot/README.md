@@ -57,10 +57,13 @@ and merge commit, also across restarts): who merged it (`by`), when (`at`), and 
 made it), `clean` (every check the base branch requires had passed on the head commit), `forced` (a person merged while a
 required check was missing, failed or still running: `missing` names them) or `unknown` (the rules or checks could not be
 read). It reads only, so it also runs on a repository in `dry_run`, and it asks GitHub for the rules and the checks of
-the head commit only for a merged pull request, once. `/metrics` has `autopilot_merges_total{repo,verdict}` and
-`autopilot_forced_merges_total{repo,by}` (counters since the start of the task: use `increase()`; the history has every
-merge). Not seen: an approval bypassed while every check passed (a ruleset bypass in GitHub's rule insights; reading it
-needs the app to have read access to the repository's administration).
+the head commit only for a merged pull request, once. `/metrics` has `autopilot_merges_recent{repo,verdict,window}`
+(the merges of the last `24h` and `30d` by verdict, every repository and verdict there from the start at 0) and, for each
+forced merge of the last 30 days, `autopilot_forced_merge_timestamp_seconds{repo,pr,by,missing}`, whose value is the time
+it was merged. They are counted from the history, which the service reads back at start, so a restart loses nothing;
+they are gauges on purpose (a counter that starts at 1 reads 0 in `increase()`). Not seen: an approval bypassed while
+every check passed (a ruleset bypass in GitHub's rule insights; reading it needs the app to have read access to the
+repository's administration).
 
 ## The panel comment
 

@@ -26,7 +26,7 @@ from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
 from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
-from osac_ci.service.merges import Merge, read_merge
+from osac_ci.service.merges import VERDICTS, Merge, Merged, MergeLog, read_merge
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import GATE, Policies, apply, read_run, reconcile
@@ -124,8 +124,7 @@ class Service:
         self.meter = Meter(clock or time.time)
         self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
         self.events: Counter[str] = Counter()  # what the service logged, by kind: the counters of /metrics
-        self.merges: Counter[tuple[str, str]] = Counter()  # merges seen, by (repository, verdict)
-        self.forced: Counter[tuple[str, str]] = Counter()  # merges past a rule, by (repository, who merged)
+        self._own_merges = MergeLog()  # the merges seen when there is no history to keep them
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._raw_say = say
         self._now = clock or time.time
@@ -196,20 +195,40 @@ class Service:
             "# TYPE autopilot_events_total counter",
         ]  # fmt: skip
         lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
-        lines += ["# TYPE autopilot_merges_total counter"]
-        lines += [
-            f'autopilot_merges_total{{repo="{_label(r)}",verdict="{v}"}} {n}'
-            for (r, v), n in sorted(self.merges.items())
-        ]
-        lines += ["# TYPE autopilot_forced_merges_total counter"]
-        lines += [
-            f'autopilot_forced_merges_total{{repo="{_label(r)}",by="{_label(b)}"}} {n}'
-            for (r, b), n in sorted(self.forced.items())
-        ]
+        lines += self._merge_lines()
         left = [(o, self.meter.remaining(o)) for o in sorted({r.split("/")[0] for r in self.config.repos})]
         lines += ["# TYPE autopilot_rate_remaining gauge"]
         lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
         return "\n".join(lines) + "\n"
+
+    def merge_log(self) -> MergeLog:
+        return self.history.merge_log if self.history is not None else self._own_merges
+
+    def _merge_lines(self) -> list[str]:
+        """The merges of the last day and of the last 30 days (``window``), counted from the log: every repository and
+        verdict is there from the start, at 0, so that a graph has a line before the first merge. Each forced merge of
+        the last 30 days is a series of its own (the pull request, who merged it and the checks that were missing), with
+        the time it was merged as the value: a table of them has a link to each pull request."""
+        now = self._now()
+        log = self.merge_log()
+        lines = ["# TYPE autopilot_merges_recent gauge"]
+        windows = (("24h", 86400.0), ("30d", 30 * 86400.0))
+        for name, seconds in windows:
+            counted = log.counts(now, seconds)
+            for repo in sorted(self.config.repos):
+                for verdict in VERDICTS:
+                    n = counted.get((repo, verdict), 0)
+                    lines.append(
+                        f'autopilot_merges_recent{{repo="{_label(repo)}",verdict="{verdict}",window="{name}"}} {n}'
+                    )
+        lines.append("# TYPE autopilot_forced_merge_timestamp_seconds gauge")
+        for merged in log.forced(now, 30 * 86400.0):
+            labels = f'repo="{_label(merged.repo)}",pr="{merged.pr}",by="{_label(merged.by or "unknown")}"'
+            lines.append(
+                f'autopilot_forced_merge_timestamp_seconds{{{labels},missing="{_label(", ".join(merged.missing))}"}} '
+                f"{merged.at:.0f}"
+            )
+        return lines
 
     def _say(self, kind: str, **fields: Any) -> None:
         self.events[kind] += 1
@@ -474,10 +493,9 @@ class Service:
             self._say("merge-error", repo=repo, pr=number, error=str(exc))
             return
         if first:
-            with self._lock:
-                self.merges[(repo, merge.verdict)] += 1
-                if merge.verdict == "forced":
-                    self.forced[(repo, merge.by or "unknown")] += 1
+            if self.history is None:  # with a history it is in the log already, as it was written
+                at = epoch(merge.at) or self._now()
+                self._own_merges.add(Merged(at, repo, merge.verdict, merge.by, merge.number, merge.missing))
             self._say("merge", repo=repo, pr=number, sha=merge.sha[:12], **merge.as_data())
 
     def _first_time(self, repo: str, merge: Merge) -> bool:

@@ -16,6 +16,8 @@ insights), which needs the app to have read access to the repository's administr
 
 from __future__ import annotations
 
+import threading
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -106,3 +108,44 @@ def read_merge(client: GitHubClient, repo: str, pull: Mapping[str, Any]) -> Merg
         return made  # the merge is recorded with who and when; the verdict stays unknown
     missing = tuple(name for name in required if seen.get(name) not in PASSING)
     return Merge(**{**made.__dict__, "verdict": FORCED if missing else CLEAN, "missing": missing})
+
+
+VERDICTS = (QUEUE, CLEAN, FORCED, UNKNOWN)
+KEPT_DAYS = 31  # how long a merge stays in the log of the last merges (the longest window asked for is 30 days)
+
+
+@dataclass(frozen=True)
+class Merged:
+    at: float  # when it was merged (epoch seconds)
+    repo: str
+    verdict: str
+    by: str
+    pr: int = 0
+    missing: tuple[str, ...] = ()
+
+
+class MergeLog:
+    """The merges of the last month, for the numbers of ``/metrics``. They are counted from the log, not with a counter:
+    a counter that starts at 1 has no value before it, so ``increase()`` reads 0 for the first merge, and a restart
+    would reset it. The log is filled from the history when the service starts, so a restart loses nothing."""
+
+    def __init__(self) -> None:
+        self._rows: list[Merged] = []
+        self._lock = threading.Lock()
+
+    def add(self, row: Merged) -> None:
+        with self._lock:
+            self._rows.append(row)
+
+    def counts(self, now: float, seconds: float) -> Counter[tuple[str, str]]:
+        """The merges of the last ``seconds``, by (repository, verdict)."""
+        return Counter((r.repo, r.verdict) for r in self.since(now, seconds))
+
+    def since(self, now: float, seconds: float) -> list[Merged]:
+        """The merges of the last ``seconds``, oldest first."""
+        with self._lock:
+            self._rows = [r for r in self._rows if r.at >= now - KEPT_DAYS * 86400]
+            return sorted((r for r in self._rows if r.at >= now - seconds), key=lambda r: r.at)
+
+    def forced(self, now: float, seconds: float) -> list[Merged]:
+        return [r for r in self.since(now, seconds) if r.verdict == FORCED]

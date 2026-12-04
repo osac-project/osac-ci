@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 from osac_ci.github.api import check_repo
 from osac_ci.service.flakes import JobIndex, Seen
+from osac_ci.service.merges import Merged, MergeLog
 
 VERSION = 1
 KINDS = ("jobs", "states", "actions", "merges")
@@ -121,6 +122,7 @@ class History:
         self._last: OrderedDict[str, str] = OrderedDict()
         self._loaded: set[str] = set()
         self.index = JobIndex()  # the jobs that ended in the last days, for the flake verdicts
+        self.merge_log = MergeLog()  # the merges of the last month, for the numbers of /metrics
 
     # --- what is remembered -----------------------------------------------------------------------------------------
 
@@ -144,6 +146,8 @@ class History:
                 self._keys[str(record.get("key"))] = None
                 if record.get("kind") == "job":
                     self._index(record)
+                else:
+                    self._merge(record)
             elif record.get("kind") == "state":
                 data = record.get("data")
                 if isinstance(data, Mapping):
@@ -151,6 +155,24 @@ class History:
             for held in (self._keys, self._last):
                 while len(held) > KEPT:
                     held.popitem(last=False)
+
+    def _merge(self, record: Mapping[str, Any]) -> None:
+        data = record.get("data")
+        if not isinstance(data, Mapping):
+            return
+        at = _epoch(str(data.get("at") or "")) or _epoch(str(record.get("ts") or ""))
+        if at is not None:
+            pr, missing = record.get("pr"), data.get("missing")
+            self.merge_log.add(
+                Merged(
+                    at,
+                    str(record.get("repo") or ""),
+                    str(data.get("verdict") or ""),
+                    str(data.get("by") or ""),
+                    pr if isinstance(pr, int) else 0,
+                    tuple(str(m) for m in missing) if isinstance(missing, list) else (),
+                )  # fmt: skip
+            )
 
     def _index(self, record: Mapping[str, Any]) -> None:
         data = record.get("data")
