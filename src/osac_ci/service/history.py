@@ -162,7 +162,7 @@ class History:
             return
         at = _epoch(str(data.get("at") or "")) or _epoch(str(record.get("ts") or ""))
         if at is not None:
-            pr, missing = record.get("pr"), data.get("missing")
+            pr, missing, rev = record.get("pr"), data.get("missing"), data.get("rev")
             self.merge_log.add(
                 Merged(
                     at,
@@ -171,7 +171,9 @@ class History:
                     str(data.get("by") or ""),
                     pr if isinstance(pr, int) else 0,
                     tuple(str(m) for m in missing) if isinstance(missing, list) else (),
-                )  # fmt: skip
+                    str(record.get("sha") or ""),
+                    rev if isinstance(rev, int) else 0,
+                )
             )
 
     def _index(self, record: Mapping[str, Any]) -> None:

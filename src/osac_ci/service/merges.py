@@ -4,7 +4,8 @@ A look at a pull request that is merged reads how it was merged and writes one r
 the pull request and its merge commit). The facts are GitHub's: ``merged_by`` and ``merged_at`` of the pull request. A
 merge is
 
-- ``queue`` when the merge queue made it (its checks passed on the queue's own commit),
+- ``queue`` when the merge queue made it: a merge queue run of GitHub Actions ran on the merge commit itself (the queue
+  merges by moving the branch to its own commit; GitHub names the person who queued it as ``merged_by``, not the bot),
 - ``forced`` when a person merged it while a check the base branch requires had not passed on the head commit (a
   missing, failed or still running check): an administrator merging past the rules does exactly that,
 - ``clean`` when every required check had passed, and
@@ -25,7 +26,7 @@ from urllib.parse import quote
 
 from osac_ci.github.api import GitHubClient, GitHubError, check_repo, paginate
 
-QUEUE_BOT = "github-merge-queue[bot]"
+REV = 2  # the revision of the verdict's rules: a record of an older one is judged again (Service.preload_history)
 PASSING = frozenset({"success", "neutral", "skipped"})
 QUEUE, FORCED, CLEAN, UNKNOWN = "queue", "forced", "clean", "unknown"
 
@@ -43,11 +44,11 @@ class Merge:
 
     @property
     def key(self) -> str:
-        return f"merge:{self.number}:{self.sha}"
+        return f"merge:{self.number}:{self.sha}:r{REV}"
 
     def as_data(self) -> dict[str, Any]:
         return {"by": self.by, "at": self.at, "base": self.base, "head": self.head, "verdict": self.verdict,
-                "missing": list(self.missing)}  # fmt: skip
+                "missing": list(self.missing), "rev": REV}  # fmt: skip
 
 
 def required_contexts(client: GitHubClient, repo: str, base: str) -> tuple[str, ...] | None:
@@ -67,20 +68,38 @@ def required_contexts(client: GitHubClient, repo: str, base: str) -> tuple[str, 
 
 
 def results_on(client: GitHubClient, repo: str, sha: str) -> dict[str, str]:
-    """What each check says about a commit (check runs and commit statuses): ``success`` or something that is not."""
+    """What each check says about a commit (check runs and commit statuses): ``success`` or something that is not. A
+    check that ran twice (a cancelled run, then the one that replaced it) says what its latest run says: the one made
+    last, which is the one with the highest id."""
     repo = check_repo(repo)
-    found: dict[str, str] = {}
+    latest: dict[str, tuple[int, str]] = {}
     for run in paginate(client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
                         params={"filter": "latest"}):  # fmt: skip
         if isinstance(run, Mapping):
             done = run.get("status") == "completed"
-            found[str(run.get("name"))] = str(run.get("conclusion") or "") if done else "pending"
+            name, ident = str(run.get("name")), int(run.get("id") or 0)
+            if name not in latest or ident > latest[name][0]:
+                latest[name] = (ident, str(run.get("conclusion") or "") if done else "pending")
+    found = {name: result for name, (_, result) in latest.items()}
     answer = client.request("GET", f"/repos/{repo}/commits/{sha}/status", params={"per_page": "100"})
     if 200 <= answer.status < 300 and isinstance(answer.data, Mapping):
         for status in answer.data.get("statuses") or []:
             if isinstance(status, Mapping) and found.get(str(status.get("context"))) not in PASSING:
                 found[str(status.get("context"))] = "success" if status.get("state") == "success" else "failure"
     return found
+
+
+def made_by_the_queue(client: GitHubClient, repo: str, sha: str) -> bool:
+    """Whether a merge queue run of GitHub Actions ran on this commit: the queue merges its own commit, so the merge
+    commit of a pull request it merged has one."""
+    answer = client.request(
+        "GET",
+        f"/repos/{check_repo(repo)}/actions/runs",
+        params={"head_sha": sha, "event": "merge_group", "per_page": "1"},
+    )
+    if not 200 <= answer.status < 300 or not isinstance(answer.data, Mapping):
+        raise GitHubError(answer.status, f"GET /repos/{repo}/actions/runs for the merge commit")
+    return int(answer.data.get("total_count") or 0) > 0
 
 
 def read_merge(client: GitHubClient, repo: str, pull: Mapping[str, Any]) -> Merge | None:
@@ -95,8 +114,11 @@ def read_merge(client: GitHubClient, repo: str, pull: Mapping[str, Any]) -> Merg
     head_sha = str(head.get("sha") or "") if isinstance(head, Mapping) else ""
     base_ref = str(base.get("ref") or "") if isinstance(base, Mapping) else ""
     made = Merge(int(pull.get("number") or 0), sha, head_sha, by, str(pull.get("merged_at") or ""), base_ref, UNKNOWN)
-    if by == QUEUE_BOT:
-        return Merge(**{**made.__dict__, "verdict": QUEUE})
+    try:
+        if made_by_the_queue(client, repo, sha):
+            return Merge(**{**made.__dict__, "verdict": QUEUE})
+    except GitHubError:
+        return made  # not known how it was merged: recorded with who and when
     if not head_sha or not base_ref:
         return made
     try:
@@ -122,6 +144,8 @@ class Merged:
     by: str
     pr: int = 0
     missing: tuple[str, ...] = ()
+    sha: str = ""  # the merge commit
+    rev: int = 0  # the revision of the rules that gave the verdict (0: before they were numbered)
 
 
 class MergeLog:
@@ -134,8 +158,18 @@ class MergeLog:
         self._lock = threading.Lock()
 
     def add(self, row: Merged) -> None:
+        """Add a merge. One judged again (same repository, pull request and merge commit) replaces the earlier one,
+        whatever order they are read in; one judged by older rules than a row that is there is not added."""
         with self._lock:
+            same = [r for r in self._rows if row.sha and (r.repo, r.pr, r.sha) == (row.repo, row.pr, row.sha)]
+            if any(r.rev > row.rev for r in same):
+                return
+            self._rows = [r for r in self._rows if r not in same]
             self._rows.append(row)
+
+    def judged_before(self, now: float, rev: int) -> list[Merged]:
+        """The merges of the last month whose verdict came from rules older than ``rev``."""
+        return [r for r in self.since(now, KEPT_DAYS * 86400.0) if r.rev < rev and r.pr]
 
     def counts(self, now: float, seconds: float) -> Counter[tuple[str, str]]:
         """The merges of the last ``seconds``, by (repository, verdict)."""

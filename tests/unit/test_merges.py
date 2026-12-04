@@ -37,10 +37,16 @@ class Api:
         self.statuses: dict[str, str] = {}
         self.rules_status = 200
         self.checks_status = 200
+        self.queue_run = False  # a merge queue run of GitHub Actions ran on the merge commit
+        self.queue_status = 200
+        self.again: list[dict[str, Any]] = []  # more runs of the same checks, made later (they have higher ids)
         self.asked: list[str] = []
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         self.asked.append(path)
+        if path == "/repos/o/r/actions/runs":
+            assert params == {"head_sha": MERGE_SHA, "event": "merge_group", "per_page": "1"}, params
+            return Response(self.queue_status, {"total_count": 1 if self.queue_run else 0}, {})
         if path == "/repos/o/r/rules/branches/main":
             rules = [] if self.required is None else [
                 {"type": "pull_request"},
@@ -51,18 +57,29 @@ class Api:
         if path == f"/repos/o/r/commits/{HEAD}/check-runs":
             if self.checks_status != 200:
                 return Response(self.checks_status, {}, {})
-            return Response(200, {"check_runs": [{"name": n, "status": s, "conclusion": c}
-                                                 for n, (s, c) in self.runs.items()]}, {})  # fmt: skip
+            first = [{"id": 100 + i, "name": n, "status": s, "conclusion": c}
+                     for i, (n, (s, c)) in enumerate(self.runs.items())]  # fmt: skip
+            return Response(200, {"check_runs": [*first, *self.again]}, {})
         if path == f"/repos/o/r/commits/{HEAD}/status":
             return Response(200, {"statuses": [{"context": c, "state": s} for c, s in self.statuses.items()]}, {})
         raise AssertionError(path)
 
 
-def test_a_merge_by_the_queue_is_the_queues_and_asks_nothing() -> None:
-    api = Api(["x"])
-    found = merges.read_merge(api, "o/r", pull(by=merges.QUEUE_BOT))  # type: ignore[arg-type]
-    assert found is not None and (found.verdict, found.by) == ("queue", merges.QUEUE_BOT)
-    assert api.asked == []
+def test_a_merge_the_queue_made_is_the_queues_and_nothing_else_is_asked() -> None:
+    """The queue moves the branch to its own commit, which has a merge queue run: GitHub names the person who queued the
+    pull request as the one who merged it, so the merger says nothing."""
+    api = Api(["E2E"])  # E2E never ran on the head commit: the queue ran it on its own commit
+    api.queue_run = True
+    found = merges.read_merge(api, "o/r", pull(by="adriengentil"))  # type: ignore[arg-type]
+    assert found is not None and (found.verdict, found.by, found.missing) == ("queue", "adriengentil", ())
+    assert api.asked == ["/repos/o/r/actions/runs"]
+
+
+def test_a_merge_is_not_judged_when_it_is_not_known_whether_the_queue_made_it() -> None:
+    api = Api(["E2E"])
+    api.queue_status = 502
+    found = merges.read_merge(api, "o/r", pull())  # type: ignore[arg-type]
+    assert found is not None and (found.verdict, found.by) == ("unknown", "dev")
 
 
 def test_a_pull_request_that_is_not_merged_has_no_merge() -> None:
@@ -205,14 +222,16 @@ def test_a_merge_is_recorded_and_counted_once_however_often_it_is_looked_at_and_
 
 
 def test_a_clean_and_a_queue_merge_are_counted_but_not_as_forced(tmp_path: Path) -> None:
-    made, _ = service(
-        tmp_path, Api(["unit"], {"unit": ("completed", "success")}), {7: pull(), 8: pull(by=merges.QUEUE_BOT)}
-    )
-    look(made, 7)
-    look(made, 8)
+    made, _ = service(tmp_path / "a", Api(["unit"], {"unit": ("completed", "success")}), {7: pull()})
+    look(made)
     assert counted(made, "clean") == 1 and counted(made, "queue") == 0
-    text = made.metrics()
-    assert "autopilot_forced_merge_timestamp_seconds{" not in text, "only a forced merge is listed"
+    api = Api(["unit"], {})  # the head commit never had the check: the queue ran it on its own commit
+    api.queue_run = True
+    queued, _ = service(tmp_path / "b", api, {7: pull(by="adriengentil")})
+    look(queued)
+    assert counted(queued, "queue") == 1 and counted(queued, "forced") == 0
+    for who in (made, queued):
+        assert "autopilot_forced_merge_timestamp_seconds{" not in who.metrics(), "only a forced merge is listed"
 
 
 def test_a_pull_request_that_is_not_merged_adds_no_request_and_no_merge(tmp_path: Path) -> None:
@@ -275,3 +294,64 @@ def test_a_series_per_repository_and_verdict_exists_before_any_merge() -> None:
     made, _ = service(None, Api([]), {})
     lines = [x for x in made.metrics().splitlines() if x.startswith("autopilot_merges_recent{")]
     assert len(lines) == 4 * 2 and all(x.endswith(" 0") for x in lines), "four verdicts, two windows, all at 0"
+
+
+# the two mistakes of the first rules (PR 2817 of osac) ---------------------------------------------------------------
+
+
+def test_a_check_that_ran_twice_says_what_its_latest_run_says_whatever_the_order_of_the_list() -> None:
+    """PR 2817 had a cancelled CI run and the CI run that replaced it: the list had both, and the cancelled one won."""
+    for order in (1, -1):
+        api = Api(["CI"], {})
+        api.again = [
+            {"id": 5, "name": "CI", "status": "completed", "conclusion": "cancelled"},
+            {"id": 9, "name": "CI", "status": "completed", "conclusion": "success"},
+        ][::order]
+        found = merges.read_merge(api, "o/r", pull())  # type: ignore[arg-type]
+        assert found is not None and (found.verdict, found.missing) == ("clean", ()), order
+    api = Api(["CI"], {})
+    api.again = [
+        {"id": 9, "name": "CI", "status": "completed", "conclusion": "success"},
+        {"id": 12, "name": "CI", "status": "completed", "conclusion": "failure"},  # the later run failed
+    ]
+    found = merges.read_merge(api, "o/r", pull())  # type: ignore[arg-type]
+    assert found is not None and (found.verdict, found.missing) == ("forced", ("CI",))
+
+
+def test_the_log_keeps_one_row_per_merge_the_one_judged_last() -> None:
+    log = merges.MergeLog()
+    log.add(merges.Merged(10.0, "o/r", "forced", "a", 7, ("CI",), "sha7", 0))
+    log.add(merges.Merged(10.0, "o/r", "queue", "a", 7, (), "sha7", 2))  # judged again by the current rules
+    log.add(merges.Merged(20.0, "o/r", "forced", "b", 8, ("E2E",), "sha8", 2))
+    assert [(r.pr, r.verdict) for r in log.since(30.0, 100.0)] == [(7, "queue"), (8, "forced")]
+    assert [r.pr for r in log.judged_before(30.0, merges.REV)] == [], "nothing is left that older rules judged"
+    log.add(merges.Merged(25.0, "o/r", "forced", "c", 9, (), "sha9", 1))
+    assert [r.pr for r in log.judged_before(30.0, merges.REV)] == [9]
+    log.add(merges.Merged(10.0, "o/r", "forced", "a", 7, ("CI",), "sha7", 0))  # read late: older rules do not win
+    assert [(r.pr, r.verdict) for r in log.since(30.0, 100.0) if r.pr == 7] == [(7, "queue")]
+
+
+def test_a_merge_the_first_rules_judged_is_judged_again_at_start_and_the_new_verdict_replaces_it(
+    tmp_path: Path,
+) -> None:
+    old = {"v": 1, "ts": "2026-12-04T16:03:23Z", "repo": "o/r", "pr": 7, "sha": MERGE_SHA, "kind": "merge",
+           "key": f"merge:7:{MERGE_SHA}", "data": {"by": "dev", "at": "2026-12-04T16:03:22Z", "base": "main",
+                                                   "head": HEAD, "verdict": "forced", "missing": ["CI"]}}  # fmt: skip
+    folder = tmp_path / "o__r"
+    folder.mkdir()
+    (folder / "2026-12.jsonl").write_text(json.dumps(old) + "\n")
+    api = Api(["CI"], {"CI": ("completed", "success")})
+    api.queue_run = True  # it was a queue merge
+    made, said = service(tmp_path, api, {7: pull()})
+    made.preload_history()
+    assert counted(made, "forced") == 1, "until it is judged again, the old verdict is what the numbers say"
+    assert [s["count"] for s in said if s["kind"] == "merges-rejudged"] == [1]
+    key = made.dirty.take(0)
+    assert key == ("pr", "o/r", 7)
+    made.handle(key)
+    made.dirty.done(key)
+    assert counted(made, "forced") == 0 and counted(made, "queue") == 1, "the new verdict replaced the old one"
+    again, said2 = service(tmp_path, Api(["CI"], {}), {7: pull()})
+    again.preload_history()
+    assert counted(again, "queue") == 1 and counted(again, "forced") == 0, "and it stays so after a restart"
+    assert not any(s["kind"] == "merges-rejudged" for s in said2), "nothing is left to judge again"

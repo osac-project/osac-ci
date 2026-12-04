@@ -53,10 +53,9 @@ deleted at start (`keep_months`, 18). Expect about 5 MB a day on a repository th
 ## Merges and force merges
 
 A look at a pull request that is merged records one `merge` entry (events `merges`, on by default; once per pull request
-and merge commit, also across restarts): who merged it (`by`), when (`at`), and a `verdict`: `queue` (the merge queue
-made it), `clean` (every check the base branch requires had passed on the head commit), `forced` (a person merged while a
+and merge commit, also across restarts): who merged it (`by`), when (`at`), and a `verdict`: `queue` (the merge queue made it: a merge queue run of Actions ran on the merge commit; GitHub names the person who queued the pull request as `by`), `clean` (every check the base branch requires had passed on the head commit), `forced` (a person merged while a
 required check was missing, failed or still running: `missing` names them) or `unknown` (the rules or checks could not be
-read). It reads only, so it also runs on a repository in `dry_run`, and it asks GitHub for the rules and the checks of
+read). A record judged by older rules is looked at again at start (`merges-rejudged`) and replaced. It reads only, so it also runs on a repository in `dry_run`, and it asks GitHub for the rules and the checks of
 the head commit only for a merged pull request, once. `/metrics` has `autopilot_merges_recent{repo,verdict,window}`
 (the merges of the last `24h` and `30d` by verdict, every repository and verdict there from the start at 0) and, for each
 forced merge of the last 30 days, `autopilot_forced_merge_timestamp_seconds{repo,pr,by,missing}`, whose value is the time

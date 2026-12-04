@@ -26,7 +26,7 @@ from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
 from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
-from osac_ci.service.merges import VERDICTS, Merge, Merged, MergeLog, read_merge
+from osac_ci.service.merges import REV, VERDICTS, Merge, Merged, MergeLog, read_merge
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import GATE, Policies, apply, read_run, reconcile
@@ -158,6 +158,20 @@ class Service:
                 self._say("history-loaded", repo=repo, records=self.history.load(repo))
             except OSError as exc:
                 self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+        self._judge_merges_again()
+
+    def _judge_merges_again(self) -> None:
+        """A merge of the last month that was judged by older rules is looked at again: the look reads the merged pull
+        request and records it with the current rules, which replaces the old verdict in the numbers. Without this a
+        wrong verdict would stay for a month, since a merged pull request is not looked at again by itself."""
+        if self.history is None:
+            return
+        again = self.history.merge_log.judged_before(self._now(), REV)
+        for merged in again:
+            if merged.repo in self.config.repos:
+                self._mark(("pr", merged.repo, merged.pr), background=True)
+        if again:
+            self._say("merges-rejudged", count=len(again))
 
     def health(self) -> tuple[bool, dict[str, Any]]:
         """Whether the service is doing its work. It is not when a look has gone on longer than ``stuck_seconds`` (a
@@ -495,7 +509,9 @@ class Service:
         if first:
             if self.history is None:  # with a history it is in the log already, as it was written
                 at = epoch(merge.at) or self._now()
-                self._own_merges.add(Merged(at, repo, merge.verdict, merge.by, merge.number, merge.missing))
+                self._own_merges.add(
+                    Merged(at, repo, merge.verdict, merge.by, merge.number, merge.missing, merge.sha, REV)
+                )
             self._say("merge", repo=repo, pr=number, sha=merge.sha[:12], **merge.as_data())
 
     def _first_time(self, repo: str, merge: Merge) -> bool:
