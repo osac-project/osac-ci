@@ -22,8 +22,8 @@ API_ROOT = "https://api.github.com"
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 DEFAULT_PER_PAGE = 100
 MAX_PAGES = 50  # same cap as the legacy readiness script, to avoid looping on a bad pagination answer
-READ_ATTEMPTS = 3  # a GET that fails in transit or with a gateway error is tried this many times in all
-RETRY_STATUSES = frozenset({502, 503, 504})
+READ_ATTEMPTS = 3  # a GET that fails in transit or with a server error is tried this many times in all
+RETRY_STATUSES = frozenset({500, 502, 503, 504})  # GitHub failing: a 500 on a read is as transient as a gateway error
 RETRY_DELAY = 1.0  # seconds before the second try; doubled before the third
 
 
