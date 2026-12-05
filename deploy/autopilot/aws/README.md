@@ -41,7 +41,9 @@ Delete the stack to remove everything but the secrets, the image and the log gro
 
 ## Cost
 
-About $51 a month (an estimate from list prices): the Fargate task $18, the load balancer $16.4, three public IPv4
+The service reads its own tagged cost from Cost Explorer through its task role (`cost:` in its configuration, the
+permission `ce:GetCostAndUsage` in the template) and the dashboard shows it; what follows is the estimate it started
+from. About $51 a month (an estimate from list prices): the Fargate task $18, the load balancer $16.4, three public IPv4
 addresses $11, GitHub traffic out about $2, the rest (metrics, alarms, secrets, logs, ECR) about $3.5. S3 is not used.
 The service is tagged `Name=<stack name>` (a cost allocation tag that is active in the account) and
 `Project=osac-ci-autopilot`, and its tasks inherit them (`PropagateTags: SERVICE`), because CloudFormation does not put

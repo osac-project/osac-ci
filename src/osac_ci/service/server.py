@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from osac_ci.github.api import GitHubError, HttpClient, check_repo, get, paginate
+from osac_ci.service import cost as costs
 from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
@@ -121,10 +122,13 @@ class Service:
         apply_entry_fn: Callable[..., tuple[str, ...]] = apply_entry,
         say: Callable[..., None] = log,
         clock: Callable[[], float] | None = None,
+        cost_fn: Callable[[], costs.CostSnapshot] | None = None,
     ) -> None:
         self.meter = Meter(clock or time.time)
         self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
         self.events: Counter[str] = Counter()  # what the service logged, by kind: the counters of /metrics
+        self._cost_fn = cost_fn or ((lambda tag=config.cost.tag_value: costs.read(tag)) if config.cost else None)
+        self._cost = costs.CostSnapshot()  # the last good reading of what the service costs
         self._own_merges = MergeLog()  # the merges seen when there is no history to keep them
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._raw_say = say
@@ -211,6 +215,7 @@ class Service:
         ]  # fmt: skip
         lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
         lines += self._merge_lines()
+        lines += self._cost_lines()
         left = [(o, self.meter.remaining(o)) for o in sorted({r.split("/")[0] for r in self.config.repos})]
         lines += ["# TYPE autopilot_rate_remaining gauge"]
         lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
@@ -247,6 +252,41 @@ class Service:
                 f'autopilot_forced_merge_timestamp_seconds{{{labels},missing="{_label(", ".join(merged.missing))}"}} '
                 f"{merged.at:.0f}"
             )
+        return lines
+
+    def refresh_cost(self) -> None:
+        """Read what the service costs (cost.py). A failure keeps the last good numbers and is said (``cost-error``): it
+        is no part of the health of the service."""
+        if self._cost_fn is None:
+            return
+        try:
+            found = self._cost_fn()
+        except costs.CostError as exc:
+            self._say("cost-error", error=str(exc))
+            return
+        with self._lock:
+            self._cost = found
+        self._say(
+            "cost",
+            services=len({s for s, _ in found.month}),
+            month=round(sum(v for (_, kind), v in found.month.items() if kind == "amortized"), 4),
+        )
+
+    def _cost_lines(self) -> list[str]:
+        """The cost of the month so far and of yesterday by AWS service, as invoiced (unblended) and with a Savings Plan
+        spread over its usage (amortized), and when it was read: 0 until it has been, so a panel can say it waits."""
+        if self._cost_fn is None:
+            return []
+        with self._lock:
+            found = self._cost
+        lines = ["# TYPE autopilot_cost_usd gauge"]
+        for window, values in (("month", found.month), ("yesterday", found.yesterday)):
+            for (name, kind), amount in sorted(values.items()):
+                lines.append(
+                    f'autopilot_cost_usd{{service="{_label(name)}",kind="{kind}",window="{window}"}} {amount:.6f}'
+                )
+        lines += ["# TYPE autopilot_cost_updated_timestamp_seconds gauge",
+                  f"autopilot_cost_updated_timestamp_seconds {found.read_at:.0f}"]  # fmt: skip
         return lines
 
     def _say(self, kind: str, **fields: Any) -> None:
@@ -809,6 +849,15 @@ def serve(config_path: Path, token: str = "") -> int:
 
     sweeping_queue = forever("queue-sweep", config.queue_sweep_seconds, service.sweep_queue)
     threading.Thread(target=sweeping_queue, name="queue-sweep", daemon=True).start()
+    if config.cost:
+        cost_seconds = config.cost.refresh_hours * 3600
+        every_so_often = forever("cost", cost_seconds, service.refresh_cost)
+
+        def costing() -> None:
+            service.refresh_cost()  # a start reads it once at once, then every so often
+            every_so_often()
+
+        threading.Thread(target=costing, name="cost", daemon=True).start()
     if config.relay_url:
         secret = read_secret(config.webhook_secret_file)
         threading.Thread(

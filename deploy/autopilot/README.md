@@ -80,6 +80,20 @@ Each `merge` record also carries what the gate, CI and E2E last said (`gate`, `c
 was merged (a `forced` merge with gate `failed` is a person overruling it; `unrecorded` is a merge the service never
 looked at before). `jq` reads them: `jq -c 'select(.kind=="request")' <path>/<owner>__<repo>/*.jsonl`.
 
+## What the service costs
+
+`cost: {tag_value: autopilot-trial, refresh_hours: 12}` makes the service read its own bill from AWS Cost Explorer with
+the credentials of its task role (ECS gives them; for a trial, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). It asks
+for everything tagged `Name` or with the stack name equal to `tag_value`, day by day for the month so far, by AWS
+service, and `/metrics` has `autopilot_cost_usd{service,kind,window}` (`kind` is `unblended`, as invoiced, or
+`amortized`, with a Savings Plan spread over the usage it covers: a plan makes the invoice say 0 for a task that is not
+free; `window` is `month` so far or `yesterday`) and `autopilot_cost_updated_timestamp_seconds` (0 until the first
+read). Cost Explorer is about a day behind and each read costs $0.01, hence the default of twice a day. A failed read
+keeps the last numbers and is logged as `cost-error` (a missing permission shows as `AccessDeniedException`); it is no
+part of the health of the service. The request is signed here with the standard library, no AWS SDK; the test has
+signatures made by botocore for the same request. The task role needs `ce:GetCostAndUsage` (the CloudFormation template
+has it).
+
 ## The panel comment
 
 `comment: true` on a repository (`repos: {owner/name: {comment: true}}`) makes the service keep one comment on each open

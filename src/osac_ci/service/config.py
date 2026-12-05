@@ -75,6 +75,13 @@ class HistoryConfig(_Strict):
     keep_months: int = Field(default=18, ge=1)  # older monthly files are deleted when the service starts
 
 
+class CostConfig(_Strict):
+    """Read what the service costs from AWS Cost Explorer (see cost.py). Absent from the configuration: not read."""
+
+    tag_value: str = "autopilot-trial"  # the resources of the stack carry it as the tag Name and as the stack name
+    refresh_hours: float = Field(default=12, ge=1)  # Cost Explorer is a day behind, and each read costs $0.01
+
+
 class Config(_Strict):
     listen: Listen = Listen()
     webhook_secret_file: Path
@@ -114,6 +121,7 @@ class Config(_Strict):
     # a pull request has waited for one, this long: a look is seconds, so minutes means the workers are stuck.
     stuck_seconds: int = Field(default=300, ge=30)
     history: HistoryConfig | None = None
+    cost: CostConfig | None = None
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
     # posts to the endpoint.

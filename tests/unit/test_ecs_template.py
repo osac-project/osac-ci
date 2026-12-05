@@ -39,3 +39,34 @@ def test_the_tasks_carry_tags_the_bill_can_be_read_by() -> None:
     tags = {tag["Key"]: tag["Value"] for tag in properties["Tags"]}
     assert tags["Project"] == "osac-ci-autopilot"
     assert tags["Name"] == {"Ref": "AWS::StackName"}, "`Name` is the cost allocation tag that is active in the account"
+
+
+def _roles() -> dict[str, dict[str, Any]]:
+    resources = yaml.load(TEMPLATE.read_text(), Loader=_Loader)["Resources"]  # noqa: S506 - our own template
+    return {name: r["Properties"] for name, r in resources.items() if r["Type"] == "AWS::IAM::Role"}
+
+
+def _actions(role: dict[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for policy in role.get("Policies") or []:
+        for statement in policy["PolicyDocument"]["Statement"]:
+            actions = statement["Action"]
+            found |= {actions} if isinstance(actions, str) else set(actions)
+    return found
+
+
+def test_the_code_may_read_the_cost_and_nothing_that_is_a_secret() -> None:
+    """The cost is read by the task role (the role of the code); the secrets only by the execution role, so reading the
+    cost does not give the code the secrets. Cost Explorer takes no resource, so the permission is one read action."""
+    roles = _roles()
+    assert "ce:GetCostAndUsage" in _actions(roles["TaskRole"])
+    assert "ce:GetCostAndUsage" not in _actions(roles["ExecutionRole"])
+    assert not any(a.startswith("secretsmanager:") for a in _actions(roles["TaskRole"])), (
+        "the code reads no secret itself"
+    )
+    cost = [p for p in roles["TaskRole"]["Policies"] if p["PolicyName"] == "read-the-cost"]
+    assert len(cost) == 1
+    [statement] = cost[0]["PolicyDocument"]["Statement"]
+    assert statement["Effect"] == "Allow" and statement["Action"] == "ce:GetCostAndUsage", (
+        "one read action, nothing wider"
+    )

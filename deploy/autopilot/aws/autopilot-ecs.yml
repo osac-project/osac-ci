@@ -101,6 +101,16 @@ Resources:
               - Effect: Allow
                 Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
                 Resource: !GetAtt HistoryFileSystem.Arn
+        # The service reads what it costs (cost: in its configuration) so the dashboard shows the bill. Read only, and
+        # on the role of the code: the role that reads the secrets is the execution role, not this one. Cost Explorer
+        # has no resource-level permissions, so this is the whole account's cost data, not only this stack's.
+        - PolicyName: read-the-cost
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ce:GetCostAndUsage
+                Resource: "*"
 
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
