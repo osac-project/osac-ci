@@ -2,9 +2,11 @@
 and not a guess.
 
 The resources of the stack carry tags (``Name`` and the stack name), so the cost of everything with them is one
-filter away: the month so far and yesterday, by AWS service, as the invoice would say it (``unblended``) and with a
-Savings Plan spread over the usage it covers (``amortized``). Both are read, since a Savings Plan makes the invoice say
-0 for a task that is not free.
+filter away: the month so far and yesterday, by AWS service. Two figures are read, and neither is the invoice: a tag
+filter sees only the lines that carry tags, and a Savings Plan's credit and the account's discounts carry none.
+``unblended`` is the usage at the rates it is billed before that credit (the Fargate task shows its full price although
+the plan covers it); ``amortized`` spreads the plan over the usage it covers, and is the closest to what the service
+costs, a little above it since the account's discounts are not in it.
 
 Cost Explorer is about a day behind, and a call costs $0.01: it is read every few hours, and a failure (no permission
 yet, the service down) keeps the last good numbers and says so; it never touches the health of the service.

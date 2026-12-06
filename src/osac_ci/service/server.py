@@ -273,8 +273,9 @@ class Service:
         )
 
     def _cost_lines(self) -> list[str]:
-        """The cost of the month so far and of yesterday by AWS service, as invoiced (unblended) and with a Savings Plan
-        spread over its usage (amortized), and when it was read: 0 until it has been, so a panel can say it waits."""
+        """The cost of the month so far and of yesterday by AWS service: ``unblended``, the usage before a Savings
+        Plan's credit (which carries no tag, so a tag filter cannot see it), and ``amortized``, with the plan spread
+        over the usage it covers. When it was read is 0 until it has been, so a panel can say it waits."""
         if self._cost_fn is None:
             return []
         with self._lock:

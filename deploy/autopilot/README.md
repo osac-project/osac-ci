@@ -85,10 +85,13 @@ looked at before). `jq` reads them: `jq -c 'select(.kind=="request")' <path>/<ow
 `cost: {tag_value: autopilot-trial, refresh_hours: 12}` makes the service read its own bill from AWS Cost Explorer with
 the credentials of its task role (ECS gives them; for a trial, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). It asks
 for everything tagged `Name` or with the stack name equal to `tag_value`, day by day for the month so far, by AWS
-service, and `/metrics` has `autopilot_cost_usd{service,kind,window}` (`kind` is `unblended`, as invoiced, or
-`amortized`, with a Savings Plan spread over the usage it covers: a plan makes the invoice say 0 for a task that is not
-free; `window` is `month` so far or `yesterday`) and `autopilot_cost_updated_timestamp_seconds` (0 until the first
-read). Cost Explorer is about a day behind and each read costs $0.01, hence the default of twice a day. A failed read
+service, and `/metrics` has `autopilot_cost_usd{service,kind,window}` (`kind` is `unblended`, the usage before a Savings
+Plan's credit, or `amortized`, with the plan spread over the usage it covers; `window` is `month` so far or `yesterday`)
+and `autopilot_cost_updated_timestamp_seconds` (0 until the first read). Neither figure is the invoice: a tag filter
+sees only the lines that carry tags, and the plan's credit and the account's discounts (an enterprise and a private rate
+card discount, about 10%) carry none. The Fargate task shows its full price as `unblended` although the plan covers it,
+and `amortized` is the closest to what it costs, a little above it. Cost Explorer is about a day behind and each
+read costs $0.01, hence the default of twice a day. A failed read
 keeps the last numbers and is logged as `cost-error` (a missing permission shows as `AccessDeniedException`); it is no
 part of the health of the service. The request is signed here with the standard library, no AWS SDK; the test has
 signatures made by botocore for the same request. The task role needs `ce:GetCostAndUsage` (the CloudFormation template
