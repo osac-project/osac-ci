@@ -27,11 +27,11 @@ from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
 from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
-from osac_ci.service.merges import REV, VERDICTS, Merge, Merged, MergeLog, read_merge
+from osac_ci.service.merges import PASSING, REV, VERDICTS, Merge, Merged, MergeLog, read_merge, results_on
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
-from osac_ci.service.reconcile import GATE, Policies, apply, read_run, reconcile
+from osac_ci.service.reconcile import E2E_SUM, GATE, CiState, Policies, apply, gate, read_run, reconcile
 from osac_ci.service.replay import AppOnly, replay_in_passes
 from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
@@ -41,6 +41,8 @@ MAX_BODY = 25 * 1024 * 1024  # GitHub caps a delivery at 25 MB
 DELIVERIES_KEPT = 10_000  # how many delivery ids are remembered to drop a delivery sent twice
 LOOKUPS_KEPT = 5_000  # how many run and commit lookups are remembered (they never change, so one request is enough)
 BRANCH_KEPT = 600  # seconds a repository's default branch is remembered
+CATCH_UP_SECONDS = 600  # how often the merged pull requests are checked for one with no record
+CATCH_UP_HOURS = 48  # how far back that check goes
 RECENT = 86_400  # a pull request changed within this many seconds is looked at first after a start
 SKEW = 5  # seconds of difference allowed between GitHub's clock and ours when comparing an update with a look
 PAUSE_MAX = 900  # the longest a look is put off because of the request budget
@@ -130,6 +132,7 @@ class Service:
         self._cost_fn = cost_fn or ((lambda tag=config.cost.tag_value: costs.read(tag)) if config.cost else None)
         self._cost = costs.CostSnapshot()  # the last good reading of what the service costs
         self._own_merges = MergeLog()  # the merges seen when there is no history to keep them
+        self.etags: EtagCache | None = None  # the cache of GitHub's answers, for the numbers of its size
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._raw_say = say
         self._now = clock or time.time
@@ -164,6 +167,38 @@ class Service:
             except OSError as exc:
                 self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
         self._judge_merges_again()
+
+    def catch_up(self) -> None:
+        """Record the merges that were missed: a delivery that never came, or a look made before GitHub said the pull
+        request was merged. One request for each repository lists the pull requests closed last; each merged one of the
+        last two days that has no record is looked at."""
+        if self.history is not None and not self.history.keeps("merges"):
+            return
+        for repo in self.config.repos:
+            try:
+                if self.history is not None:
+                    self.history.load(repo)
+                path = f"/repos/{check_repo(repo)}/pulls"
+                params = {"state": "closed", "sort": "updated", "direction": "desc", "per_page": "100"}
+                answer = self._clients.client_for(repo).request("GET", path, params=params)
+                if answer.status != 200 or not isinstance(answer.data, list):
+                    raise GitHubError(answer.status, f"GET {path}")
+            except (GitHubError, OSError) as exc:
+                self._say("error", key=["catch-up", repo], error=str(exc))
+                continue
+            missed = []
+            for pull in answer.data:
+                if not isinstance(pull, Mapping) or not isinstance(pull.get("number"), int):
+                    continue
+                at = epoch(str(pull.get("merged_at") or ""))
+                if at is None or at < self._now() - CATCH_UP_HOURS * 3600:
+                    continue
+                number, sha = int(pull["number"]), str(pull.get("merge_commit_sha") or "")
+                if not self.merge_log().has(repo, number, sha, REV):
+                    missed.append(number)
+                    self._mark(("pr", repo, number), background=True)
+            if missed:
+                self._say("catch-up", repo=repo, prs=missed)
 
     def _judge_merges_again(self) -> None:
         """A merge of the last month that was judged by older rules is looked at again: the look reads the merged pull
@@ -216,6 +251,7 @@ class Service:
         lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
         lines += self._merge_lines()
         lines += self._cost_lines()
+        lines += self._memory_lines()
         left = [(o, self.meter.remaining(o)) for o in sorted({r.split("/")[0] for r in self.config.repos})]
         lines += ["# TYPE autopilot_rate_remaining gauge"]
         lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
@@ -223,6 +259,18 @@ class Service:
 
     def merge_log(self) -> MergeLog:
         return self.history.merge_log if self.history is not None else self._own_merges
+
+    def _memory_lines(self) -> list[str]:
+        """The memory of the process and what the cache of GitHub's answers holds of it."""
+        lines: list[str] = []
+        resident = resident_bytes()
+        if resident:
+            lines += ["# TYPE autopilot_memory_bytes gauge", f"autopilot_memory_bytes {resident}"]
+        if self.etags is not None:
+            count, size = self.etags.size()
+            lines += ["# TYPE autopilot_cache_entries gauge", f"autopilot_cache_entries {count}"]
+            lines += ["# TYPE autopilot_cache_bytes gauge", f"autopilot_cache_bytes {size}"]
+        return lines
 
     def _merge_lines(self) -> list[str]:
         """The merges of the last day and of the last 30 days (``window``), counted from the log: every repository and
@@ -242,8 +290,8 @@ class Service:
                         f'autopilot_merges_recent{{repo="{_label(repo)}",verdict="{verdict}",window="{name}"}} {n}'
                     )
         lines.append("# TYPE autopilot_merges_by_gate gauge")
-        for (repo, verdict, gate), n in sorted(log.by_gate(now, 30 * 86400.0).items()):
-            labels = f'repo="{_label(repo)}",verdict="{verdict}",gate="{_label(gate)}",window="30d"'
+        for (repo, verdict, said), n in sorted(log.by_gate(now, 30 * 86400.0).items()):
+            labels = f'repo="{_label(repo)}",verdict="{verdict}",gate="{_label(said)}",window="30d"'
             lines.append(f"autopilot_merges_by_gate{{{labels}}} {n}")
         lines.append("# TYPE autopilot_forced_merge_timestamp_seconds gauge")
         for merged in log.forced(now, 30 * 86400.0):
@@ -565,6 +613,8 @@ class Service:
             if merge is None:
                 return
             states = self._states_at_merge(repo, merge)
+            if states.get("gate_of") == "entry" and self.config.is_dry(repo):
+                states = self._with_current_flow(client, repo, merge, states)
             first = self._first_time(repo, merge, states)
         except GitHubError as exc:
             self._say("merge-error", repo=repo, pr=number, error=str(exc))
@@ -592,7 +642,7 @@ class Service:
         with what happened (a merge past a gate that said failed, or a gate that said passed on a commit that was not
         merged). A merge the queue made was tested as a queue entry, on the merge commit itself, so it is the entry's
         word that counts; any other merge is judged by the head commit of the pull request. Empty when the service
-        never looked at that commit."""
+        never looked at that commit: the head commit of a queue merge is no stand-in for its entry."""
         if self.history is None:
             return {}
         self.history.load(repo)
@@ -602,8 +652,22 @@ class Service:
                 entry = {f: self.history.last_state("entry", number, merge.sha, f) for f in fields}
                 if any(entry.values()):
                     return {**{f: v for f, v in entry.items() if v}, "gate_of": "entry"}
+            return {}
         found = {f: self.history.last_state("pr", merge.number, merge.head, f) for f in fields}
         return {field: value for field, value in found.items() if value}
+
+    def _with_current_flow(self, client: Any, repo: str, merge: Merge, states: dict[str, str]) -> dict[str, str]:
+        """Where the service only watches, it starts no E2E, so a queue entry that needs suites would wait for ever. The
+        E2E of the entry is then the one the current flow wrote on the same commit, and the gate is what it would have
+        said with that result: CI as the service judged it, and E2E as it ran."""
+        if states.get("e2e") == "passed":
+            return states
+        result = results_on(client, repo, merge.sha).get(E2E_SUM)
+        if result is None:
+            return states
+        e2e = "passed" if result in PASSING else "running" if result == "pending" else "failed"
+        said, _ = gate(CiState(states.get("ci", "none")), e2e, False)
+        return {**states, "e2e": e2e, "gate": said, "e2e_of": "current-flow"}
 
     def _first_time(self, repo: str, merge: Merge, states: Mapping[str, str] | None = None) -> bool:
         """Whether this merge is new: it is recorded in the history (which remembers across restarts) or, without one,
@@ -677,6 +741,7 @@ class Service:
         plan = self._reconcile_entry(client, repo, sha, policy, settings, app_id=self.config.app.id, branch=branch)
         if self.config.is_dry(repo):
             self._say("entry-plan", dry_run=True, **plan.as_dict())
+            self._remember_entry(repo, plan, ())
             return
         done = self._apply_entry(Allowed(client), plan, settings, self.config.app.id, branch)
         if done or plan.present:
@@ -803,6 +868,17 @@ def handler_for(service: Service) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def resident_bytes(status: Path = Path("/proc/self/status")) -> int:
+    """The memory the process holds now (0 where the system does not say)."""
+    try:
+        for line in status.read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
 def repeat(
     stop: threading.Event, what: str, seconds: float, work: Callable[[], None], say: Callable[..., None]
 ) -> None:
@@ -838,6 +914,7 @@ def serve(config_path: Path, token: str = "") -> int:
         )
     )
     service = Service(config, read_secret(config.webhook_secret_file), clients)
+    service.etags = cache
     start_workers(service.dirty, config.workers, service.handle, service.failed)
     stop = threading.Event()
 
@@ -850,6 +927,8 @@ def serve(config_path: Path, token: str = "") -> int:
 
     sweeping_queue = forever("queue-sweep", config.queue_sweep_seconds, service.sweep_queue)
     threading.Thread(target=sweeping_queue, name="queue-sweep", daemon=True).start()
+    catching_up = forever("catch-up", CATCH_UP_SECONDS, service.catch_up)
+    threading.Thread(target=catching_up, name="catch-up", daemon=True).start()
     if config.cost:
         cost_seconds = config.cost.refresh_hours * 3600
         every_so_often = forever("cost", cost_seconds, service.refresh_cost)
@@ -881,6 +960,7 @@ def serve(config_path: Path, token: str = "") -> int:
         relay=bool(config.relay_url))  # fmt: skip
     service.preload_history()
     service.sweep()  # a start is a restart: look at everything once
+    service.catch_up()  # and at what was merged while no task was listening
     if config.replay_hours and isinstance(clients, AppTokens):
         threading.Thread(
             target=lambda: replay_in_passes(

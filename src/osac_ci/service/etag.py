@@ -5,11 +5,17 @@ reviews, its files, the policy, who is in which team): measured on osac, 69 of 8
 sends an ``ETag`` with each answer; asked again with ``If-None-Match``, it answers 304 with no body, and a 304 is not
 counted against the rate limit. The cache keeps the last answer of each read and hands it back on a 304, so the answer
 is always exactly what GitHub has: nothing is ever stale. It lives in memory and losing it only costs the first reads.
+
+An answer is kept as compressed JSON and parsed again when GitHub says it did not change. Parsed, an answer takes about
+150 KB on average (the jobs of a run take 740 KB), so 5,000 of them would not fit in the task; compressed they take a
+small part of that, and the cache is limited by their size as well as by their number.
 """
 
 from __future__ import annotations
 
+import json
 import threading
+import zlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -18,18 +24,30 @@ from typing import Any
 from osac_ci.github.api import Response
 
 KEPT = 5_000  # how many answers are kept
+KEPT_BYTES = 64 * 1024 * 1024  # and how many bytes of compressed answers
 
 
 @dataclass(frozen=True)
 class Kept:
     etag: str
-    data: Any
+    packed: bytes  # the answer as compressed JSON
     headers: Mapping[str, str]
+
+    @classmethod
+    def of(cls, etag: str, data: Any, headers: Mapping[str, str]) -> Kept:
+        text = json.dumps(data, separators=(",", ":"))
+        return cls(etag, zlib.compress(text.encode(), 1), headers)
+
+    @property
+    def data(self) -> Any:
+        """A new copy of the answer at each call: what a caller does with it cannot change what is kept."""
+        return json.loads(zlib.decompress(self.packed))
 
 
 class EtagCache:
-    def __init__(self, limit: int = KEPT) -> None:
-        self._limit = limit
+    def __init__(self, limit: int = KEPT, limit_bytes: int = KEPT_BYTES) -> None:
+        self._limit, self._limit_bytes = limit, limit_bytes
+        self._bytes = 0
         self._kept: OrderedDict[str, Kept] = OrderedDict()
         self._lock = threading.Lock()
         self.not_modified = 0  # answers served by GitHub's 304, which cost nothing
@@ -44,10 +62,19 @@ class EtagCache:
 
     def put(self, key: str, kept: Kept) -> None:
         with self._lock:
+            before = self._kept.pop(key, None)
+            if before is not None:
+                self._bytes -= len(before.packed)
             self._kept[key] = kept
-            self._kept.move_to_end(key)
-            while len(self._kept) > self._limit:
-                self._kept.popitem(last=False)
+            self._bytes += len(kept.packed)
+            while self._kept and (len(self._kept) > self._limit or self._bytes > self._limit_bytes):
+                _, oldest = self._kept.popitem(last=False)
+                self._bytes -= len(oldest.packed)
+
+    def size(self) -> tuple[int, int]:
+        """How many answers are kept, and the bytes they take."""
+        with self._lock:
+            return len(self._kept), self._bytes
 
     def count(self, not_modified: bool) -> None:
         with self._lock:
@@ -81,7 +108,7 @@ class ConditionalClient:
         self._cache.count(False)
         etag = answer.headers.get("etag")
         if answer.status == 200 and etag:
-            self._cache.put(key, Kept(etag, answer.data, answer.headers))
+            self._cache.put(key, Kept.of(etag, answer.data, answer.headers))
         return answer
 
 

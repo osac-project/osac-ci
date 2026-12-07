@@ -168,6 +168,11 @@ class MergeLog:
             self._rows = [r for r in self._rows if r not in same]
             self._rows.append(row)
 
+    def has(self, repo: str, pr: int, sha: str, rev: int) -> bool:
+        """Whether this merge is recorded, judged by rules of ``rev`` or newer."""
+        with self._lock:
+            return any((r.repo, r.pr, r.sha) == (repo, pr, sha) and r.rev >= rev for r in self._rows)
+
     def judged_before(self, now: float, rev: int) -> list[Merged]:
         """The merges of the last month whose verdict came from rules older than ``rev``."""
         return [r for r in self.since(now, KEPT_DAYS * 86400.0) if r.rev < rev and r.pr]

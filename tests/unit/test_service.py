@@ -597,6 +597,18 @@ def test_a_refusal_of_the_jobs_is_not_taken_for_github_failing() -> None:
     assert not any(path.endswith("/check-runs") for path in api.asked), "a 403 is not worked around"
 
 
+def test_a_listed_run_whose_jobs_are_gone_is_passed_over_for_the_one_before_it() -> None:
+    """A run can still be listed after GitHub deleted it, and then its jobs answer 404."""
+    runs = [{"id": 3, "event": "merge_group", "status": "completed"},
+            {"id": 2, "event": "pull_request", "status": "completed"}]  # fmt: skip
+    api = ShakyApi(runs, {2: [{"name": "lint", "status": "completed", "conclusion": "success"}]})
+    api.jobs_status[3] = 404
+    state = reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+    assert (state.state, state.run_id) == ("passed", 2)
+    api.jobs_status[2] = 404
+    assert reconcile.ci_state(api, "o/r", SHA, "ci.yml").state == "none"  # type: ignore[arg-type]
+
+
 def test_a_run_that_github_deleted_is_not_an_error_and_is_left_out() -> None:
     api = ShakyApi([], {})
     api.checks = [check_of_run(7, "lint"), check_of_run(8, "unit", "failure")]

@@ -146,16 +146,19 @@ def read_run(client: GitHubClient, repo: str, run_id: int) -> Mapping[str, Any] 
     return answer.data
 
 
-def run_jobs(client: GitHubClient, repo: str, sha: str, run_id: int) -> list[Mapping[str, Any]]:
-    """The latest jobs of a run. When GitHub fails to answer for the run's jobs (some runs get a 502 on every try), the
-    same jobs are read as the check runs of GitHub Actions on the commit that name the run: they carry the name, status,
-    conclusion and link of each job, which is all the state needs (no steps)."""
+def run_jobs(client: GitHubClient, repo: str, sha: str, run_id: int) -> list[Mapping[str, Any]] | None:
+    """The latest jobs of a run, or ``None`` when the run is gone (it can still be listed after it was deleted). When
+    GitHub fails to answer for the run's jobs (some runs get a 502 on every try), the same jobs are read as the check
+    runs of GitHub Actions on the commit that name the run: they carry the name, status, conclusion and link of each
+    job, which is all the state needs (no steps)."""
     repo = check_repo(repo)
     try:
         return list(
             paginate(client, f"/repos/{repo}/actions/runs/{int(run_id)}/jobs", key="jobs", params={"filter": "latest"})
         )
     except GitHubError as exc:
+        if exc.status == 404:
+            return None
         if exc.status not in GITHUB_FAILING or not sha:
             raise
     checks = paginate(
@@ -183,9 +186,10 @@ def ci_runs(
         r for r in paginate(client, path, key="workflow_runs", params={"head_sha": sha}) if isinstance(r, Mapping)
     ]
     runs = [r for r in listed if r.get("event") in ("pull_request", "merge_group") and isinstance(r.get("id"), int)]
-    if runs:
-        runs.sort(key=lambda r: int(r["id"]), reverse=True)
-        return [(r, run_jobs(client, repo, sha, int(r["id"]))) for r in runs[:1]]
+    for run in sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]:
+        jobs = run_jobs(client, repo, sha, int(run["id"]))
+        if jobs is not None:
+            return [(run, jobs)]
     checks = paginate(client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
                       params={"app_id": ACTIONS_APP_ID, "filter": "latest"})  # fmt: skip
     by_run: dict[int, list[Mapping[str, Any]]] = {}
@@ -390,6 +394,8 @@ def find_run(
     first: E2eRun | None = None
     for run in newest_first:
         listed = run_jobs(client, repo, str(run.get("head_sha") or ""), int(run["id"]))
+        if listed is None:
+            continue  # deleted since it was listed
         jobs = {
             str(j.get("name") or ""): (
                 str(j.get("status") or ""),

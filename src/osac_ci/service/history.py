@@ -108,6 +108,14 @@ def _line(record: Mapping[str, Any]) -> str:
     return json.dumps(record, separators=(",", ":"), sort_keys=False, ensure_ascii=False)
 
 
+def _gate_of_record(data: Mapping[str, Any]) -> str:
+    """What the gate said about a recorded merge. The queue tests its own commit, so for a queue merge only the word on
+    the queue entry counts: records that took the head commit of the pull request instead say nothing."""
+    if data.get("verdict") == "queue" and data.get("gate_of") != "entry":
+        return ""
+    return str(data.get("gate") or "")
+
+
 class History:
     def __init__(
         self,
@@ -173,7 +181,7 @@ class History:
                     tuple(str(m) for m in missing) if isinstance(missing, list) else (),
                     str(record.get("sha") or ""),
                     rev if isinstance(rev, int) else 0,
-                    str(data.get("gate") or ""),
+                    _gate_of_record(data),
                 )
             )
 
@@ -194,6 +202,10 @@ class History:
         """The last value recorded for a state of a pull request at a commit ("" when there is none)."""
         with self._lock:
             return self._last.get(f"state:{scope}:{pr}:{sha}:{field}", "")
+
+    def keeps(self, kind: str) -> bool:
+        """Whether records of this kind (as the configuration names it) are written."""
+        return kind in self._kinds
 
     def observe(self, repo: str, kind: str, pr: int, sha: str, key: str, data: Mapping[str, Any]) -> bool:
         """Record something seen around a pull request (observe.py), once. Returns whether it was written now."""

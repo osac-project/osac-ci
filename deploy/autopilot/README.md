@@ -75,10 +75,24 @@ log line of the same kind:
   (bots' boilerplate is not kept), and a box ticked on the comment of a bot (the control comment): who and which suite.
 - `pr-event`: `auto_merge_enabled`, `auto_merge_disabled`, `enqueued` and `dequeued` (with GitHub's reason), by whom, when.
 
-Each `merge` record also carries what the gate, CI and E2E last said (`gate`, `ci`, `e2e`): about the head commit, or for a merge the queue made (it was tested as a queue entry, on the merge commit) about that entry, with `gate_of: entry`, and
+Each `merge` record also carries what the gate, CI and E2E last said (`gate`, `ci`, `e2e`): about the head commit, or
+for a merge the queue made (it was tested as a queue entry, on the merge commit) about that entry, with
+`gate_of: entry`. The head commit never stands in for a queue entry. Where the service only watches (a dry run) it
+starts no E2E, so the E2E of a queue entry is the `E2E` check the current flow wrote on that commit
+(`e2e_of: current-flow`): what is compared then is the service's judgment of CI, not which suites it would have run.
 `/metrics` has `autopilot_merges_by_gate{repo,verdict,gate,window="30d"}`: the evidence that the gate agrees with what
-was merged (a `forced` merge with gate `failed` is a person overruling it; `unrecorded` is a merge the service never
-looked at before). `jq` reads them: `jq -c 'select(.kind=="request")' <path>/<owner>__<repo>/*.jsonl`.
+was merged (a `forced` merge with gate `failed` is a person overruling it; `unrecorded` is a merge the service has no
+word on). `jq` reads them: `jq -c 'select(.kind=="request")' <path>/<owner>__<repo>/*.jsonl`.
+
+A merge can be missed (a delivery that never came, or a look made before GitHub said the pull request was merged), so at
+start and every ten minutes the pull requests closed last are listed (one request for each repository) and each merge of
+the last two days with no record is looked at (log line `catch-up`).
+
+## Memory
+
+Most of it is the cache of GitHub's answers, kept so that a read GitHub answers with 304 costs nothing. They are kept as
+compressed JSON, limited to 5,000 answers and 64 MB. `/metrics` has `autopilot_memory_bytes`, `autopilot_cache_entries`
+and `autopilot_cache_bytes`.
 
 ## What the service costs
 

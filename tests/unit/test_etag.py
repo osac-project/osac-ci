@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from osac_ci.github.api import HttpClient, Response
-from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
+from osac_ci.service.etag import ConditionalClient, EtagCache, Kept, OneLook
 
 pytestmark = pytest.mark.unit
 
@@ -152,3 +152,24 @@ def test_the_extra_headers_cannot_be_left_out_by_accident() -> None:
 
     HttpClient("tok", opener=opener).request("GET", "/x")
     assert seen[0].get_header("If-none-match") is None
+
+
+def test_the_cache_is_limited_by_the_bytes_it_holds_and_the_oldest_answers_go_first() -> None:
+    answers = {name: Kept.of(name, {"text": name * 4000}, {}) for name in "abc"}
+    two = len(answers["a"].packed) + len(answers["b"].packed)
+    cache = EtagCache(limit=100, limit_bytes=two + 1)
+    for name, kept in answers.items():
+        cache.put(name, kept)
+    assert cache.get("a") is None and cache.get("b") is not None and cache.get("c") is not None
+    assert cache.size() == (2, len(answers["b"].packed) + len(answers["c"].packed))
+    cache.put("c", answers["a"])  # the same read answered again: counted once
+    assert cache.size() == (2, two)
+    assert len(answers["a"].packed) < 400, "4,000 characters of repetitive JSON are kept compressed"
+
+
+def test_what_a_caller_does_with_a_kept_answer_does_not_change_what_is_kept() -> None:
+    gh = Github()
+    client = ConditionalClient(gh, EtagCache())
+    client.request("GET", "/x")
+    client.request("GET", "/x").data["version"] = 99
+    assert client.request("GET", "/x").data == {"version": 1}
