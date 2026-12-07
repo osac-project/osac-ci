@@ -70,3 +70,20 @@ def test_the_code_may_read_the_cost_and_nothing_that_is_a_secret() -> None:
     assert statement["Effect"] == "Allow" and statement["Action"] == "ce:GetCostAndUsage", (
         "one read action, nothing wider"
     )
+
+
+def test_the_code_may_describe_its_own_service_and_knows_its_name() -> None:
+    """For the capacity numbers: one read action, on this service alone, with the names the permission is for."""
+    [policy] = [p for p in _roles()["TaskRole"]["Policies"] if p["PolicyName"] == "read-the-service"]
+    [statement] = policy["PolicyDocument"]["Statement"]
+    assert statement["Effect"] == "Allow" and statement["Action"] == "ecs:DescribeServices"
+    resources = yaml.load(TEMPLATE.read_text(), Loader=_Loader)["Resources"]  # noqa: S506 - our own template
+    name = resources["Service"]["Properties"]["ServiceName"]
+    assert statement["Resource"] == {
+        "Sub": f"arn:${{AWS::Partition}}:ecs:${{AWS::Region}}:${{AWS::AccountId}}:service/${{Cluster}}/{name}"
+    }, "this service, not every service of the account"
+    containers = resources["TaskDefinition"]["Properties"]["ContainerDefinitions"]
+    [ours] = [c for c in containers if c["Name"] == "autopilot"]
+    environment = {e["Name"]: e["Value"] for e in ours["Environment"]}
+    assert environment["AUTOPILOT_ECS_SERVICE"] == name
+    assert environment["AUTOPILOT_ECS_CLUSTER"] == {"Ref": "Cluster"}

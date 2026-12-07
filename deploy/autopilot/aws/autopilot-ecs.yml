@@ -111,6 +111,15 @@ Resources:
               - Effect: Allow
                 Action: ce:GetCostAndUsage
                 Resource: "*"
+        # How many tasks the service has and how its rollout stands, for the capacity dashboard. Read only, and only
+        # this service.
+        - PolicyName: read-the-service
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:DescribeServices
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/autopilot"
 
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -444,6 +453,8 @@ Resources:
             - {SourceVolume: history, ContainerPath: /data/history}
           Environment:
             - {Name: AUTOPILOT_CONFIG, Value: !Ref ServiceConfig}
+            - {Name: AUTOPILOT_ECS_CLUSTER, Value: !Ref Cluster}
+            - {Name: AUTOPILOT_ECS_SERVICE, Value: autopilot}  # the ServiceName below
           Secrets:
             - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
             - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}

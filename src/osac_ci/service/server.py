@@ -20,11 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from osac_ci.github.api import GitHubError, HttpClient, check_repo, get, paginate
+from osac_ci.service import capacity, relay
 from osac_ci.service import cost as costs
-from osac_ci.service import relay
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
-from osac_ci.service.etag import ConditionalClient, EtagCache, OneLook
+from osac_ci.service.etag import KEPT_BYTES, ConditionalClient, EtagCache, OneLook
 from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
 from osac_ci.service.merges import PASSING, REV, VERDICTS, Merge, Merged, MergeLog, read_merge, results_on
@@ -43,6 +43,8 @@ LOOKUPS_KEPT = 5_000  # how many run and commit lookups are remembered (they nev
 BRANCH_KEPT = 600  # seconds a repository's default branch is remembered
 CATCH_UP_SECONDS = 600  # how often the merged pull requests are checked for one with no record
 CATCH_UP_HOURS = 48  # how far back that check goes
+CAPACITY_SECONDS = 60  # how often ECS is asked how many tasks the service has
+CAPACITY_STALE = 300  # a count of tasks older than this is not shown: it may no longer be true
 RECENT = 86_400  # a pull request changed within this many seconds is looked at first after a start
 SKEW = 5  # seconds of difference allowed between GitHub's clock and ours when comparing an update with a look
 PAUSE_MAX = 900  # the longest a look is put off because of the request budget
@@ -133,6 +135,10 @@ class Service:
         self._cost = costs.CostSnapshot()  # the last good reading of what the service costs
         self._own_merges = MergeLog()  # the merges seen when there is no history to keep them
         self.etags: EtagCache | None = None  # the cache of GitHub's answers, for the numbers of its size
+        self.task_use: Callable[[], capacity.TaskUse | None] = capacity.task
+        self.service_state: Callable[[], capacity.ServiceState | None] = capacity.service
+        self._tasks: capacity.ServiceState | None = None  # the last good count of the tasks of the service
+        self._capacity_failed: dict[str, str] = {}  # by what was read: the failure said, so that it is said once
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._raw_say = say
         self._now = clock or time.time
@@ -252,6 +258,7 @@ class Service:
         lines += self._merge_lines()
         lines += self._cost_lines()
         lines += self._memory_lines()
+        lines += self._capacity_lines()
         left = [(o, self.meter.remaining(o)) for o in sorted({r.split("/")[0] for r in self.config.repos})]
         lines += ["# TYPE autopilot_rate_remaining gauge"]
         lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
@@ -270,6 +277,55 @@ class Service:
             count, size = self.etags.size()
             lines += ["# TYPE autopilot_cache_entries gauge", f"autopilot_cache_entries {count}"]
             lines += ["# TYPE autopilot_cache_bytes gauge", f"autopilot_cache_bytes {size}"]
+            lines += ["# TYPE autopilot_cache_limit_bytes gauge", f"autopilot_cache_limit_bytes {KEPT_BYTES}"]
+        return lines
+
+    def _capacity_failure(self, what: str, error: str) -> None:
+        if error != self._capacity_failed.get(what):
+            self._say("capacity-error", what=what, error=error)
+        self._capacity_failed[what] = error
+
+    def refresh_capacity(self) -> None:
+        """Ask ECS how many tasks the service has. A failure keeps the last count for a while and is said once."""
+        try:
+            found = self.service_state()
+        except capacity.CapacityError as exc:
+            self._capacity_failure("service", str(exc))
+            return
+        self._capacity_failed.pop("service", None)
+        self._tasks = found
+
+    def _capacity_lines(self) -> list[str]:
+        """What the task has and uses (read now) and the tasks of the service (read once a minute)."""
+        lines: list[str] = []
+        try:
+            use = self.task_use()
+            self._capacity_failed.pop("task", None)
+        except capacity.CapacityError as exc:
+            use = None
+            self._capacity_failure("task", str(exc))
+        if use is not None:
+            for name, kind, value in (
+                ("autopilot_task_cpu_limit_vcpus", "gauge", use.cpu_limit),
+                ("autopilot_task_cpu_seconds_total", "counter", round(use.cpu_seconds, 3)),
+                ("autopilot_task_memory_limit_bytes", "gauge", use.memory_limit),
+                ("autopilot_task_memory_used_bytes", "gauge", use.memory_used),
+                ("autopilot_task_started_timestamp_seconds", "gauge", int(use.started)),
+            ):
+                lines += [f"# TYPE {name} {kind}", f"{name} {value}"]
+            labels = f'revision="{_label(use.revision)}",image="{_label(use.image)}"'
+            lines += ["# TYPE autopilot_task_info gauge", f"autopilot_task_info{{{labels}}} 1"]
+        tasks = self._tasks
+        if tasks is not None and self._now() - tasks.read_at <= CAPACITY_STALE:
+            lines.append("# TYPE autopilot_service_tasks gauge")
+            for state, n in (("desired", tasks.desired), ("running", tasks.running), ("pending", tasks.pending)):
+                lines.append(f'autopilot_service_tasks{{state="{state}"}} {n}')
+            lines += [
+                "# TYPE autopilot_service_deployments gauge",
+                f"autopilot_service_deployments {tasks.deployments}",
+            ]
+            lines.append("# TYPE autopilot_service_rollout_info gauge")
+            lines.append(f'autopilot_service_rollout_info{{state="{_label(tasks.rollout)}"}} 1')
         return lines
 
     def _merge_lines(self) -> list[str]:
@@ -929,6 +985,13 @@ def serve(config_path: Path, token: str = "") -> int:
     threading.Thread(target=sweeping_queue, name="queue-sweep", daemon=True).start()
     catching_up = forever("catch-up", CATCH_UP_SECONDS, service.catch_up)
     threading.Thread(target=catching_up, name="catch-up", daemon=True).start()
+    counting = forever("capacity", CAPACITY_SECONDS, service.refresh_capacity)
+
+    def count_tasks() -> None:
+        service.refresh_capacity()  # a start reads it once at once, then every minute
+        counting()
+
+    threading.Thread(target=count_tasks, name="capacity", daemon=True).start()
     if config.cost:
         cost_seconds = config.cost.refresh_hours * 3600
         every_so_often = forever("cost", cost_seconds, service.refresh_cost)

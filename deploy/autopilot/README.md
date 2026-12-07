@@ -91,8 +91,13 @@ the last two days with no record is looked at (log line `catch-up`).
 ## Memory
 
 Most of it is the cache of GitHub's answers, kept so that a read GitHub answers with 304 costs nothing. They are kept as
-compressed JSON, limited to 5,000 answers and 64 MB. `/metrics` has `autopilot_memory_bytes`, `autopilot_cache_entries`
-and `autopilot_cache_bytes`.
+compressed JSON, limited to 5,000 answers and 64 MB. `/metrics` has `autopilot_memory_bytes`, `autopilot_cache_entries`,
+`autopilot_cache_bytes` and `autopilot_cache_limit_bytes`.
+
+On ECS `/metrics` also says what the task has and uses (`autopilot_task_*`, from the task metadata endpoint, no
+permission needed) and, with `ecs:DescribeServices` on its own service, how many tasks are wanted, running and starting
+and how the rollout stands (`autopilot_service_*`, read once a minute). A failed read leaves those numbers out and is
+logged once (`capacity-error`); it is no part of the health. The service runs one task: two need a leader lease.
 
 ## What the service costs
 
