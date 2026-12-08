@@ -34,6 +34,8 @@ class Checks:
         self.writes: list[dict[str, Any]] = []
         self.fail = False
         self.next_id = 100
+        self.after_write: Any = None  # something another run does right after this run's next write
+        self.listed_upto: int | None = None  # GitHub lists a write a moment after it took it: nothing newer shows yet
 
     def add(self, name: str = "E2E", app: str = CHECK_APP, **fields: Any) -> dict[str, Any]:
         run = {"id": self.next_id, "name": name, "app": {"slug": app}, "status": "in_progress", "conclusion": None,
@@ -48,6 +50,8 @@ class Checks:
         if method == "GET" and path == f"{BASE}/commits/{SHA}/check-runs":
             name = (params or {}).get("check_name")
             items = [r for r in self.runs if name is None or r["name"] == name]
+            if self.listed_upto is not None:
+                items = [r for r in items if r["id"] <= self.listed_upto]
             return Response(200, {"check_runs": items[(page - 1) * per : page * per]})
         if method == "GET" and (m := re.fullmatch(rf"{BASE}/actions/runs/(\d+)", path)):
             state = self.states.get(int(m.group(1)))
@@ -60,7 +64,11 @@ class Checks:
                 return Response(403, {"message": "Resource not accessible by integration"})
             self.add(body["name"], status=body["status"], conclusion=body.get("conclusion"), output=body["output"],
                      details_url=body.get("details_url", ""))  # fmt: skip
-            return Response(201, {"id": self.runs[-1]["id"]})
+            mine = self.runs[-1]["id"]
+            if self.after_write is not None:
+                hook, self.after_write = self.after_write, None
+                hook(self)
+            return Response(201, {"id": mine})
         return Response(404, {"message": f"no route for {method} {path}"})
 
     def newest(self, name: str = "E2E") -> dict[str, Any]:
@@ -280,3 +288,29 @@ def test_track_and_settle_write_the_suite_lines_as_check_runs_and_leave_a_newer_
 def test_existing_from_is_unchanged_for_statuses() -> None:
     got = existing_from({"state": "pending", "description": "Running: vmaas", "target_url": OTHER_URL})
     assert got.run_id == 400
+
+
+def test_two_decisions_in_a_row_do_not_both_stand_down_while_github_is_behind() -> None:
+    """What happened on a real pull request: the first run claimed, read back the waiting line before its claim and
+    stood down; the next took the claim over, read back the first one's and stood down too. The check said Running and
+    nothing ran. Each look back shows what was there before the run's own write."""
+    first, second = RUN, RUN + 1
+    world = Checks({first: "completed"})
+    run_report(world, entry("wait-approval", reason="no approval yet"), run_id=RUN - 1)
+    world.listed_upto = world.newest("E2E")["id"]
+    assert run_report(world, entry("start"), run_id=first).start
+
+    world.writes.clear()
+    claim = world.newest("E2E")
+    claim["details_url"] = f"https://x/o/r/actions/runs/{first}"
+    world.listed_upto = claim["id"]  # the second sees the first one's claim, of a run that has ended, and not its own
+    found = report(world, REPO, [entry("start")], second, f"https://x/o/r/actions/runs/{second}", "checks")
+    assert found.start and "E2E / VMaaS Full Install" in {w["name"] for w in world.writes}
+
+
+def test_a_line_written_after_the_claim_stops_this_run_even_when_its_run_has_ended() -> None:
+    world = Checks({RUN + 1: "completed"})
+    link = f"https://x/o/r/actions/runs/{RUN + 1}"
+    world.after_write = lambda w: w.add(output={"title": "Running: vmaas, caas"}, details_url=link)
+    found = run_report(world, entry("start"))
+    assert (found.state, found.start) == ("already-running", False)
