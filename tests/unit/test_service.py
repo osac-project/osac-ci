@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1247,10 +1248,163 @@ def test_a_comparison_cut_at_its_limit_runs_every_suite_and_another_entrys_run_i
     assert look_entry(api, one_area).start == ("alpha",), "the run of another entry says nothing about this one"
 
 
-def test_a_commit_that_is_no_pull_requests_head_is_looked_at_as_a_queue_entry(said: list[dict[str, Any]]) -> None:
-    service = make(said, Gh([{"number": 4, "head": {"sha": "b" * 40}}]))
-    service.handle(("sha", "o/r", SHA))  # the CI run of an entry: its commit is the entry's
+QUEUE_BRANCH = f"gh-readonly-queue/main/pr-12-{'b' * 40}"
+
+
+@pytest.mark.parametrize(
+    ("event", "item"),
+    [
+        ("workflow_run", {"head_sha": SHA, "head_branch": QUEUE_BRANCH, "pull_requests": []}),
+        ("workflow_job", {"head_sha": SHA, "head_branch": QUEUE_BRANCH, "run_id": 55, "conclusion": "failure"}),
+        ("check_suite", {"head_sha": SHA, "head_branch": QUEUE_BRANCH, "pull_requests": []}),
+        ("check_run", {"head_sha": SHA, "check_suite": {"head_branch": QUEUE_BRANCH}, "pull_requests": []}),
+    ],
+)  # fmt: skip
+def test_a_delivery_of_a_queue_branch_is_a_look_at_the_entry(
+    event: str, item: dict[str, Any], said: list[dict[str, Any]]
+) -> None:
+    gh = Gh()
+    service = make(said, gh)
+    assert deliver(service, event, {**repo(**{event: item}), "action": "completed"}) == 202
     assert service.dirty.take(0) == ("entry", "o/r", SHA)
+    assert gh.calls == [], "the branch says it: nothing is asked"
+    assert service.dirty.take(0.01) is None
+
+
+@pytest.mark.parametrize("branch", ["trunk", "fix/gh-readonly-queue/x", None])
+def test_a_commit_of_no_pull_request_off_the_queue_branches_is_no_entry(
+    branch: str | None, said: list[dict[str, Any]]
+) -> None:
+    """Found live: the tip of the default branch was looked at as an entry for every workflow that ran on it."""
+    service = make(said, Gh())
+    suite = {"head_sha": SHA, "head_branch": branch, "pull_requests": []}
+    assert deliver(service, "check_suite", {**repo(check_suite=suite), "action": "completed"}) == 202
+    key = service.dirty.take(0)
+    assert key == ("sha", "o/r", SHA)
+    service.handle(key)
+    service.dirty.done(key)
+    assert service.dirty.take(0.01) is None
+    assert said[-1] == {"kind": "found", "repo": "o/r", "sha": SHA[:12], "prs": []}
+
+
+def test_a_delivery_of_a_queue_branch_that_names_its_pull_request_looks_at_that() -> None:
+    suite = {"head_sha": SHA, "head_branch": QUEUE_BRANCH, "pull_requests": [{"number": 3}]}
+    assert webhook.target_of("check_suite", repo(check_suite=suite)) == webhook.Target("o/r", (3,))
+
+
+@pytest.mark.parametrize(("conclusion", "looked"), [("success", False), ("skipped", False), ("failure", True)])
+def test_only_a_job_of_a_queue_entry_that_decides_something_is_looked_at(
+    conclusion: str, looked: bool, said: list[dict[str, Any]]
+) -> None:
+    service = make(said, Gh())
+    job_of = {"head_sha": SHA, "head_branch": QUEUE_BRANCH, "run_id": 55, "conclusion": conclusion}
+    deliver(service, "workflow_job", {**repo(workflow_job=job_of), "action": "completed"})
+    assert service.dirty.take(0.01) == (("entry", "o/r", SHA) if looked else None)
+
+
+# the lookups that stand in for a list of runs that is behind --------------------------------------------------------
+
+NOW = 1_800_000_000.0
+
+
+def stamp(ago: float) -> str:
+    return datetime.fromtimestamp(NOW - ago, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class PagedChecks:
+    """A commit with many check runs, newest first, a hundred to a page, as GitHub lists them."""
+
+    def __init__(self, checks: list[dict[str, Any]]) -> None:
+        self.checks = checks
+        self.pages: list[int] = []
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        assert path == f"/repos/o/r/commits/{SHA}/check-runs", path
+        asked = dict(params or {})
+        assert (asked["app_id"], asked["filter"], asked["per_page"]) == ("15368", "latest", "100")
+        page = int(asked["page"])
+        self.pages.append(page)
+        return Response(200, {"check_runs": self.checks[(page - 1) * 100 : page * 100]}, {})
+
+
+def aged(count: int, ago: float | None) -> list[dict[str, Any]]:
+    return [{"name": f"c{i}", "started_at": None if ago is None else stamp(ago)} for i in range(count)]
+
+
+@pytest.mark.parametrize(
+    ("checks", "pages", "read"),
+    [
+        (aged(40, 10), 1, 40),  # one page: all of it, however old
+        (aged(40, 99_999), 1, 40),
+        (aged(150, 10), 2, 150),
+        (aged(150, 10) + aged(500, 7200), 3, 300),  # stops at the first page that is all older than an hour
+        (aged(300, 3500) + aged(10, 7200), 4, 310),
+        (aged(250, None), 3, 250),  # no start time is not taken for old
+        (aged(6000, 10), 50, 5000),  # more than the page limit: what was read, not an error
+    ],
+)
+def test_the_checks_of_a_commit_are_read_as_far_back_as_they_are_recent(
+    checks: list[dict[str, Any]], pages: int, read: int
+) -> None:
+    api = PagedChecks(checks)
+    found = reconcile.recent_checks(api, "o/r", SHA, now=lambda: NOW)  # type: ignore[arg-type]
+    assert (api.pages, len(found)) == (list(range(1, pages + 1)), read)
+    assert found == checks[:read]
+
+
+class BusyCommit(RunsApi):
+    """The runs are not in the list, and the commit has more check runs than the page limit allows."""
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        if path != f"/repos/o/r/commits/{SHA}/check-runs":
+            return super().request(method, path, params=params, body=body)
+        page = int((params or {})["page"])
+        return Response(200, {"check_runs": self.checks[(page - 1) * 100 : page * 100]}, {})
+
+
+def test_a_busy_commit_still_shows_the_ci_run_that_just_started() -> None:
+    api = BusyCommit([], {})
+    other = {"name": "scan", "status": "completed", "conclusion": "success", "html_url": "https://example.com/x"}
+    api.checks = [check("unit", 55, "in_progress", None)] + [other] * 6000
+    api.by_id = {55: {"id": 55, "path": ".github/workflows/ci.yml", "event": "merge_group", "status": "in_progress"}}
+    state = reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+    assert (state.state, state.run_id) == ("running", 55)
+
+
+class BusyMain(Api):
+    """The default branch's head commit has more check runs than the page limit allows."""
+
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        if method != "GET" or path != f"/repos/o/r/commits/{MAIN}/check-runs":
+            return super().request(method, path, params=params, body=body)
+        page = int((params or {})["page"])
+        return Response(200, {"check_runs": self.main_checks[(page - 1) * 100 : page * 100]}, {})
+
+
+def test_a_busy_default_branch_still_shows_the_e2e_run_that_was_just_started() -> None:
+    api = BusyMain()
+    title = f"Autopilot E2E · #7 · {SHA}"
+    other = {"name": "scan", "status": "completed", "conclusion": "success", "html_url": "https://example.com/x"}
+    api.main_checks = [check("alpha", 90, "in_progress", None)] + [other] * 6000
+    api.run_by_id = {90: {"id": 90, "event": "workflow_dispatch", "path": ".github/workflows/e2e.yml",
+                          "display_title": title, "status": "in_progress", "html_url": "https://r/90"}}  # fmt: skip
+    run = reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml")  # type: ignore[arg-type]
+    assert run is not None and run.id == 90 and set(run.jobs) == {"alpha"}
+
+
+def test_the_stand_in_for_a_runs_jobs_still_refuses_a_list_it_cannot_read_whole() -> None:
+    """A part of one run's jobs could call it passed with a failed one left out."""
+    api = BusyShakyCommit([], {})
+    api.checks = [check_of_run(55, "unit")] * 6000
+    with pytest.raises(GitHubError, match="too many pages"):
+        reconcile.run_jobs(api, "o/r", SHA, 55)  # type: ignore[arg-type]
+
+
+class BusyShakyCommit(BusyCommit):
+    def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
+        if path.endswith("/jobs"):
+            return Response(502, {}, {})
+        return super().request(method, path, params=params, body=body)
 
 
 # a run must cover the suites the change needs -----------------------------------------------------------------------

@@ -21,6 +21,7 @@ RUN_TITLE = re.compile(r"Autopilot [A-Za-z0-9 ]+ · #(?P<number>[0-9]+) · (?P<s
 # The E2E run of a merge queue entry: named for the entry's commit (its pull request number is only for people).
 QUEUE_RUN = re.compile(r"Autopilot E2E queue · #(?P<number>[0-9]+) · (?P<sha>[0-9a-f]{40})")
 SHA = re.compile(r"[0-9a-f]{40}")
+QUEUE_BRANCH = "gh-readonly-queue/"  # GitHub builds each merge queue entry on a branch of its own under this
 EARLY = {"opened": "new", "reopened": "check", "ready_for_review": "check"}  # the actions that start the comment
 
 
@@ -65,6 +66,20 @@ def _number(value: object) -> tuple[int, ...]:
     return (value,) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else ()
 
 
+def on_queue(item: object) -> bool:
+    """The delivery's run, job or check suite is on a merge queue branch, so its commit is an entry's. Only this says
+    so: a commit that merged was an entry too, and what later runs on it as the tip of the default branch is not about
+    the queue."""
+    return isinstance(item, Mapping) and str(item.get("head_branch") or "").startswith(QUEUE_BRANCH)
+
+
+def _of_commit(repo: str, numbers: tuple[int, ...], sha: str, run_id: int, item: object) -> Target:
+    """The target of a delivery about a commit: its pull requests when it names them; else the queue entry when it is on
+    a queue branch; else the commit, whose pull requests are looked up."""
+    sha = sha if not numbers and SHA.fullmatch(sha) else ""
+    return Target(repo, numbers, sha, run_id, entry=bool(sha) and on_queue(item))
+
+
 def _from_run(run: Mapping[str, Any], repo: str) -> Target:
     queued = QUEUE_RUN.fullmatch(str(run.get("display_title") or ""))
     if queued:
@@ -73,8 +88,7 @@ def _from_run(run: Mapping[str, Any], repo: str) -> Target:
     title = RUN_TITLE.fullmatch(str(run.get("display_title") or ""))
     if not numbers and title:
         numbers = (int(title["number"]),)
-    sha = str(run.get("head_sha") or "")
-    return Target(repo, numbers, sha if not numbers and SHA.fullmatch(sha) else "")
+    return _of_commit(repo, numbers, str(run.get("head_sha") or ""), 0, run)
 
 
 def target_of(event: str, payload: Mapping[str, Any], app_login: str = "") -> Target | None:
@@ -114,14 +128,14 @@ def target_of(event: str, payload: Mapping[str, Any], app_login: str = "") -> Ta
         sha = str(job.get("head_sha") or "")
         run_id = job.get("run_id")
         run_id = run_id if isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > 0 else 0
-        return Target(repo, (), sha if SHA.fullmatch(sha) else "", run_id) if run_id or SHA.fullmatch(sha) else None
+        return _of_commit(repo, (), sha, run_id, job) if run_id or SHA.fullmatch(sha) else None
     if event in ("check_suite", "check_run"):
         item = payload.get(event)
         if not isinstance(item, Mapping):
             return None
         numbers = _numbers(item.get("pull_requests"))
-        sha = str(item.get("head_sha") or "")
-        return Target(repo, numbers, sha if not numbers and SHA.fullmatch(sha) else "")
+        suite = item if event == "check_suite" else item.get("check_suite")
+        return _of_commit(repo, numbers, str(item.get("head_sha") or ""), 0, suite)
     if event == "merge_group":
         group = payload.get("merge_group")
         sha = str(group.get("head_sha") or "") if isinstance(group, Mapping) else ""

@@ -18,13 +18,14 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
 from osac_ci import yamlio
 from osac_ci.e2e_start import Action, Decision, Inputs, decide, fetch_inputs, line_state, suites_of
-from osac_ci.github.api import GitHubClient, GitHubError, check_repo, get, paginate
+from osac_ci.github.api import DEFAULT_PER_PAGE, MAX_PAGES, GitHubClient, GitHubError, check_repo, get, paginate
 from osac_ci.planner import latest_checks
 from osac_ci.policy import JiraReference, Policy, load_policy
 from osac_ci.service.config import Repo
@@ -173,6 +174,36 @@ def run_jobs(client: GitHubClient, repo: str, sha: str, run_id: int) -> list[Map
     ]
 
 
+CHECKS_WINDOW = 3600  # how far back the check runs of a commit are read for a run the list of runs does not show yet
+
+
+def _started_before(check: Mapping[str, Any], moment: float) -> bool:
+    try:
+        return datetime.fromisoformat(str(check.get("started_at")).replace("Z", "+00:00")).timestamp() < moment
+    except ValueError:
+        return False  # no start time: it is not known to be old
+
+
+def recent_checks(
+    client: GitHubClient, repo: str, sha: str, now: Callable[[], float] = time.time
+) -> list[Mapping[str, Any]]:
+    """The check runs of GitHub Actions on a commit, newest first (GitHub's order), as far back as ``CHECKS_WINDOW``.
+
+    For the lookups that stand in for a list of runs that is behind: what they look for is minutes old. The tip of the
+    default branch collects the checks of every workflow that runs on it, thousands on a busy day, so the list is not
+    read to its end, and reaching the page limit is not an error."""
+    path = f"/repos/{check_repo(repo)}/commits/{sha}/check-runs"
+    since = now() - CHECKS_WINDOW
+    found: list[Mapping[str, Any]] = []
+    for page in range(1, MAX_PAGES + 1):
+        params = {"app_id": ACTIONS_APP_ID, "filter": "latest", "per_page": str(DEFAULT_PER_PAGE), "page": str(page)}
+        items = get(client, path, params)["check_runs"]
+        found.extend(c for c in items if isinstance(c, Mapping))
+        if len(items) < DEFAULT_PER_PAGE or all(_started_before(c, since) for c in items):
+            break
+    return found
+
+
 def ci_runs(
     client: GitHubClient, repo: str, sha: str, workflow: str
 ) -> list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]]:
@@ -190,10 +221,8 @@ def ci_runs(
         jobs = run_jobs(client, repo, sha, int(run["id"]))
         if jobs is not None:
             return [(run, jobs)]
-    checks = paginate(client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
-                      params={"app_id": ACTIONS_APP_ID, "filter": "latest"})  # fmt: skip
     by_run: dict[int, list[Mapping[str, Any]]] = {}
-    for check in checks:
+    for check in recent_checks(client, repo, sha):
         found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))
         if found:
             by_run.setdefault(int(found["id"]), []).append(check)
@@ -340,14 +369,8 @@ def _run_from_checks(client: GitHubClient, repo: str, workflow: str, named: Call
     sha = str(head.get("sha") or "") if isinstance(head, Mapping) else ""
     if not sha:
         return None
-    checks = paginate(
-        client,
-        f"/repos/{repo}/commits/{sha}/check-runs",
-        key="check_runs",
-        params={"app_id": ACTIONS_APP_ID, "filter": "latest"},
-    )
     by_run: dict[int, list[Mapping[str, Any]]] = {}
-    for check in checks:
+    for check in recent_checks(client, repo, sha):
         found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))
         if found:
             by_run.setdefault(int(found["id"]), []).append(check)

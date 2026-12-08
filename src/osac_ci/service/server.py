@@ -33,7 +33,7 @@ from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import E2E_SUM, GATE, CiState, Policies, apply, gate, read_run, reconcile
 from osac_ci.service.replay import AppOnly, replay_in_passes
-from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, signature_ok, target_of
+from osac_ci.service.webhook import QUEUE_RUN, RUN_TITLE, SHA, Target, on_queue, signature_ok, target_of
 from osac_ci.service.work import Dirty, start_workers
 from osac_ci.service.writer import Allowed, comment_body, put_comment
 
@@ -458,6 +458,8 @@ class Service:
             return False
         if job.get("conclusion") not in ("success", "skipped"):
             return False
+        if on_queue(job):
+            return True  # a queue entry's CI: the service's own E2E run is dispatched on the default branch, not here
         repository = payload.get("repository")
         repo = str(repository.get("full_name") or "") if isinstance(repository, Mapping) else ""
         with self._lock:
@@ -558,9 +560,9 @@ class Service:
             self._say("found", repo=repo, sha=str(which)[:12], prs=numbers)
             for number in numbers:
                 self._mark(("pr", repo, number), background=not urgent)
-            if not numbers:
-                # The commit of a merge queue entry (or of no one): the look at the entry says which.
-                self._mark(("entry", repo, which), background=not urgent)
+            # A commit of no pull request is not taken for a queue entry: an entry is known by the branch its deliveries
+            # name (webhook.py) and by the queue sweep. This is mostly the tip of the default branch, which every
+            # workflow that runs there reports on.
             return
         if kind == "entry":
             self._entry(repo, str(which))

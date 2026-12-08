@@ -36,6 +36,10 @@ prints the table). What does it, all of it settings of the configuration:
   succeeds; `completed` at every end; `all` at every event.
 - Conditional reads (no setting): a read GitHub answers "not modified" costs nothing, so a look pays only for what
   changed.
+- Queue entries (no setting): a commit is looked at as a merge queue entry when the delivery names a
+  `gh-readonly-queue/` branch, or the queue sweep lists it. Workflows that run on the default branch report on its tip,
+  which is no entry. Where a list of runs is behind, a commit's check runs are read newest first, an hour back, so that
+  a tip with thousands of them is no error.
 - `budget_reserve` and `budget_floor`: below the reserve only events and queue entries are looked at; below the floor
   nothing is, until GitHub gives the budget back (it names the time in every answer).
 
