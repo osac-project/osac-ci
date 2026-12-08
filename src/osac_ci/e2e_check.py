@@ -29,7 +29,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -113,6 +113,7 @@ class Existing:
     state: str  # pending | success | failure | error
     description: str
     external_id: str  # waiting | not-affected | run:<id> | "" (see ``existing_from``)
+    id: int = field(default=0, compare=False)  # GitHub's id of the line: a later one has a higher id (0: not known)
 
     @property
     def phase(self) -> Phase:
@@ -417,6 +418,7 @@ def newest_status(
             {"success": "success", "failure": "failure"}.get(str(run.get("conclusion")), "error") if done else "pending"
         )
         return {
+            "id": run["id"],
             "state": state,
             "description": str((run.get("output") or {}).get("title") or ""),
             "target_url": run.get("details_url") or "",
@@ -441,7 +443,7 @@ def existing_from(status: Mapping[str, Any]) -> Existing:
         external = NOT_AFFECTED_ID
     else:
         external = f"{RUN_PREFIX}{run}" if run is not None else ""
-    return Existing(state, description, external)
+    return Existing(state, description, external, int(status.get("id") or 0))
 
 
 def fast_track_on(client: GitHubClient, repo: str, sha: str, number: int | None = None) -> FastTrack | None:
@@ -519,10 +521,10 @@ def post_status(
     description: str,
     target_url: str = "",
     kind: str = "statuses",
-) -> None:
-    """Write one line. Statuses: a commit status. Check runs: a check run of the token's app (the OSAC CI app), in
-    progress for ``pending`` (the page draws a spinner), else completed with ``success``, ``failure`` or ``cancelled``;
-    the newest of a name counts, so nothing is patched."""
+) -> int:
+    """Write one line and return GitHub's id of it (0 when the answer names none). Statuses: a commit status. Check
+    runs: a check run of the token's app (the OSAC CI app), in progress for ``pending`` (the page draws a spinner), else
+    completed with ``success``, ``failure`` or ``cancelled``; the newest of a name counts, so nothing is patched."""
     if state not in WRITE_STATES:
         raise ValueError(f"state must be one of {', '.join(WRITE_STATES)}, not {state!r}")
     if kind not in KINDS:
@@ -554,14 +556,36 @@ def post_status(
     if response.status not in (200, 201):
         message = response.data.get("message", "") if isinstance(response.data, dict) else ""
         raise GitHubError(response.status, f"writing the {context} {what} failed: {message}")
+    written = response.data.get("id") if isinstance(response.data, dict) else None
+    return written if isinstance(written, int) else 0
 
 
-def write_status(client: GitHubClient, repo: str, sha: str, write: Write, run_url: str, kind: str = "statuses") -> None:
+def write_status(client: GitHubClient, repo: str, sha: str, write: Write, run_url: str, kind: str = "statuses") -> int:
+    """Write the ``E2E`` line and return GitHub's id of it, or 0 when nothing was written."""
     if kind == "checks" and fast_track_on(client, repo, sha) is not None:
         # A fast track (of any pull request: the check belongs to the commit) passed it: nothing is written over it, the
         # suites it stopped would say Cancelled.
-        return
-    post_status(client, repo, sha, CONTEXT, write.state, write.description, run_url if write.link else "", kind)
+        return 0
+    url = run_url if write.link else ""
+    return post_status(client, repo, sha, CONTEXT, write.state, write.description, url, kind)
+
+
+def overtaken(newest: Existing | None, written: int, run_id: int, alive: Callable[[int], bool]) -> bool:
+    """Whether another run holds the E2E, from what the commit shows after run ``run_id`` claimed it (``written``: the
+    id of its claim, 0 when it wrote none).
+
+    GitHub's list can be behind a write that just succeeded, so reading back no line, or a line older than this run's,
+    does not mean another run claimed it: taking it so left the E2E saying Running with no suite started. Another run
+    has it when its line is newer, or when it is the claim of a run still alive that the first look did not see."""
+    if newest is not None and newest.run_id == run_id:
+        return False
+    if not written:
+        return True  # nothing to compare with: a fast track kept the write out, or this run's claim is not the newest
+    if newest is None:
+        return False
+    if newest.id > written:
+        return True
+    return newest.phase is Phase.RUNNING and newest.run_id is not None and alive(newest.run_id)
 
 
 def report(
@@ -594,9 +618,14 @@ def report(
         raise ValueError(f"lines kind must be one of {', '.join(KINDS)}, not {lines_kind!r}")
     tiers = dict(_tiers(entry))
     existing = latest_check(client, repo, sha, kind)
-    outcome = plan(entry, existing, run_id, lambda rid: run_is_alive(client, repo, rid))
+
+    def alive(rid: int) -> bool:
+        return run_is_alive(client, repo, rid)
+
+    outcome = plan(entry, existing, run_id, alive)
+    written = 0
     for write in outcome.writes:
-        write_status(client, repo, sha, write, run_url, kind)
+        written = write_status(client, repo, sha, write, run_url, kind)
     number = int(entry["number"])
     by_hand = bool(entry.get("manual"))
     if outcome.start and by_hand:
@@ -607,11 +636,11 @@ def report(
         # until the retest ends (the end of the suite writes the answer). Anything else the check says stays.
         wait_for_rerun(client, repo, sha, dict(lines), run_url, kind)
     elif outcome.start:
-        # Two runs for the same commit can both have read "no claim yet". Look again after writing: if the newest status
-        # is not this run's, another run claimed the E2E in between and this one must not start the suites. The calling
-        # workflow must also run one decision at a time per commit; this look only narrows the window.
+        # Two runs for the same commit can both have read "no claim yet". Look again after writing: if another run has
+        # claimed the E2E (see ``overtaken``), this one must not start the suites. The calling workflow must also run
+        # one decision at a time per commit; this look only narrows the window.
         newest = latest_check(client, repo, sha, kind)
-        if newest is None or newest.run_id != run_id:
+        if overtaken(newest, written, run_id, alive):
             other = f"run {newest.run_id}" if newest is not None and newest.run_id else "another run"
             return Report(sha, number, "already-running", False, _suites(entry), f"{other} claimed the E2E first")
         # The suite lines appear together with E2E, not a job start later (and replace a result left by an earlier

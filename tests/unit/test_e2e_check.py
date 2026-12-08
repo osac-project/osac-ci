@@ -48,6 +48,8 @@ class World:
         self.fail_writes = False
         self.after_write: Callable[[World], None] | None = None  # something another run does right after a write
         self.next_id = 100
+        self.unlisted: set[int] = set()  # lines GitHub has taken but does not list yet
+        self.lagging = False  # what is written from now on is such a line
 
     def add(self, **fields: Any) -> dict[str, Any]:
         status: dict[str, Any] = {
@@ -61,12 +63,15 @@ class World:
         status.update(fields)
         self.next_id += 1
         self.statuses.insert(0, status)
+        if self.lagging:
+            self.unlisted.add(status["id"])
         return status
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if method == "GET" and path == f"{BASE}/commits/{SHA}/statuses":
             page, per = int((params or {}).get("page", 1)), int((params or {}).get("per_page", 100))
-            return Response(200, self.statuses[(page - 1) * per : page * per])
+            listed = [s for s in self.statuses if s["id"] not in self.unlisted]
+            return Response(200, listed[(page - 1) * per : page * per])
         if method == "GET" and (m := re.fullmatch(rf"{BASE}/actions/runs/(\d+)", path)):
             status = self.runs.get(int(m.group(1)))
             return Response(404, {}) if status is None else Response(200, {"status": status})
@@ -74,14 +79,14 @@ class World:
             self.writes.append(body)
             if self.fail_writes:
                 return Response(403, {"message": "Resource not accessible by integration"})
-            self.add(
+            mine = self.add(
                 **{k: body[k] for k in ("context", "state", "description") if k in body},
                 target_url=body.get("target_url", ""),
             )
             if self.after_write is not None:
                 hook, self.after_write = self.after_write, None
                 hook(self)
-            return Response(201, {"id": self.statuses[0]["id"]})
+            return Response(201, {"id": mine["id"]})
         return Response(404, {"message": f"no route for {method} {path}"})
 
     def newest(self, context: str = "E2E") -> dict[str, Any]:
@@ -569,3 +574,57 @@ def test_a_claim_nobody_overtook_starts() -> None:
 def test_a_comment_that_asks_for_nothing_writes_nothing() -> None:
     out = e2e_check.plan({"action": "skip-not-a-request"}, None, 500, lambda rid: False)
     assert out.state == "ignored" and not out.start and not out.writes
+
+
+# GitHub lists a write a moment after it took it ----------------------------------------------------------------
+
+
+def waiting_line(world: World) -> None:
+    world.add(description="Waiting for an approval: none yet", target_url=OTHER_URL)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [lambda w: None, waiting_line, running],
+    ids=["nothing on the commit", "an older waiting line", "an older claim of a run that ended"],
+)
+def test_a_claim_github_does_not_list_yet_is_not_taken_for_another_runs(before: Callable[[World], Any]) -> None:
+    """The E2E said Running and no suite ever started: the run read back the line before its own and stood down."""
+    world = World(runs={OTHER_RUN: "completed"})
+    before(world)
+    world.lagging = True
+    found = run_report(world, entry("start"))
+    assert found.start and found.state == "running"
+    assert {w["context"] for w in world.writes} > {"E2E"}, "and its suite lines are written"
+
+
+def test_a_newer_claim_wins_even_while_this_runs_own_is_not_listed() -> None:
+    world = World(runs={OTHER_RUN: "completed"})
+    world.lagging = True
+
+    def another(w: World) -> None:
+        w.lagging = False
+        running(w)
+
+    world.after_write = another
+    found = run_report(world, entry("start"))
+    assert (found.state, found.start) == ("already-running", False)
+
+
+def test_a_live_claim_the_first_look_missed_stops_this_run() -> None:
+    world = World(runs={OTHER_RUN: "in_progress"})
+    running(world)
+    missed = world.statuses[0]["id"]
+    world.unlisted = {missed}  # not listed at the first look ...
+    world.after_write = lambda w: w.unlisted.discard(missed)  # ... and listed at the second, its own still not
+    world.lagging = True
+    found = run_report(world, entry("start"))
+    assert (found.state, found.start) == ("already-running", False)
+    assert f"run {OTHER_RUN}" in found.note
+
+
+@pytest.mark.parametrize("newest", [None, Existing("success", "Fast track: skipped by bob", "run:400")])
+def test_a_run_that_wrote_no_claim_starts_only_when_the_newest_line_is_its_own(newest: Existing | None) -> None:
+    """A fast track keeps the write out; the run that asked must then start nothing."""
+    assert e2e_check.overtaken(newest, 0, RUN, lambda _: False)
+    assert not e2e_check.overtaken(Existing("pending", "Running: vmaas", f"run:{RUN}"), 0, RUN, lambda _: False)
