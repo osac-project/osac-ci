@@ -31,6 +31,7 @@ from osac_ci.policy import JiraReference, Policy, load_policy
 from osac_ci.service.config import Repo
 from osac_ci.service.panel import ci_detail, render
 from osac_ci.service.writer import Check, Existing, dispatch, own_checks, put_check
+from osac_ci.title_rule import check_title
 
 FAILED = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"})
 POLICY_TTL = 60.0  # seconds a policy read from the default branch is kept before it is read again
@@ -300,6 +301,16 @@ TITLE_MAX = 300
 def jira_state(pull: Mapping[str, Any], rule: JiraReference) -> tuple[str, str]:
     """(state, what the line says) of the Jira reference: ``passed``, ``failed`` or ``pending`` (a label that Prow has
     not set yet: it may still come)."""
+    if rule.release_prefix:
+        base = pull.get("base")
+        base_ref = str(base.get("ref") or "") if isinstance(base, Mapping) else ""
+        if not base_ref:
+            return "pending", "the branch of the pull request cannot be read"  # no verdict is better than a wrong one
+        verdict = check_title(base_ref, str(pull.get("title") or ""))
+        if not verdict.ok:
+            return "failed", verdict.why
+        if verdict.reference_in_title:  # Prow does not label a title with a prefix: the title is all there is to read
+            return "passed", "Valid branch prefix and reference"
     if rule.mode == "label":
         labels = pull.get("labels")
         names = {str(x.get("name")) for x in labels if isinstance(x, Mapping)} if isinstance(labels, list) else set()
@@ -312,15 +323,15 @@ def jira_state(pull: Mapping[str, Any], rule: JiraReference) -> tuple[str, str]:
     return "failed", "No Jira reference: start the title with OSAC-1234: or NO-ISSUE:"
 
 
-def gate(ci: CiState, e2e: str, draft: bool, jira: str | None = None) -> tuple[str, str]:
+def gate(ci: CiState, e2e: str, draft: bool, jira: str | None = None, jira_why: str = "") -> tuple[str, str]:
     """The one required check: failed as soon as anything failed, passed only when everything passed. ``jira`` is the
-    state of the Jira reference line when the policy has one (None: the policy has none)."""
+    state of the Jira reference line when the policy has one (None: the policy has none), ``jira_why`` what it says."""
     if ci.state == "failed":
         return "failed", f"CI failed: {', '.join(ci.failed)}"
     if e2e == "failed":
         return "failed", "E2E failed"
     if jira == "failed":
-        return "failed", "no Jira reference in the title"
+        return "failed", jira_why or "no Jira reference in the title"
     if draft:
         return "pending", "a draft"
     parts = [("CI", ci.state), ("E2E", e2e)] + ([("Jira reference", jira)] if jira is not None else [])
@@ -548,7 +559,7 @@ def reconcile(
         pull = get(client, f"/repos/{repo}/pulls/{number}")
         jira, jira_why = jira_state(pull if isinstance(pull, Mapping) else {}, policy.jira_reference)
         jira_checks = (check_of(policy.jira_reference.check, jira, jira_why),)
-    gate_state, gate_why = gate(ci, e2e, inputs.draft, jira)
+    gate_state, gate_why = gate(ci, e2e, inputs.draft, jira, jira_why)
     rows = [(policy.jira_reference.check, jira, jira_why)] if policy.jira_reference is not None and jira else []
     rows += [("CI", ci.state, ci_detail(ci.passed, ci.failed, ci.running)), ("E2E", e2e, e2e_why)]
     rows += [("  " + c.name.rsplit(" / ", 1)[-1], c.conclusion or c.status, c.title) for c in line_checks]

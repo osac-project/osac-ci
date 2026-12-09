@@ -1645,6 +1645,69 @@ def test_the_jira_reference_follows_the_title_or_the_label(mode: str, pull: dict
     assert reconcile.jira_state(pull, JiraReference(mode=mode))[0] == expected  # type: ignore[arg-type]
 
 
+def on_branch(base: str, title: str, labels: tuple[str, ...] = ()) -> dict[str, Any]:
+    return {"base": {"ref": base}, "title": title, "labels": [{"name": name} for name in labels]}
+
+
+@pytest.mark.parametrize("mode", ["label", "title"])
+@pytest.mark.parametrize(
+    ("pull", "expected"),
+    [
+        # a release pull request: the prefix and the reference are in the title, Prow's label is neither needed nor read
+        (on_branch("release-0.5", "[release-0.5] OSAC-1234: a change"), "passed"),
+        (on_branch("release-0.5", "[release-0.5] NO-ISSUE: a change"), "passed"),
+        (on_branch("release-0.5", "OSAC-1234: a change", ("jira/valid-reference",)), "failed"),  # no prefix
+        (on_branch("release-0.5", "[release-0.4] OSAC-1234: a change"), "failed"),  # the wrong branch
+        (on_branch("release-0.5", "[release-0.5] a change"), "failed"),  # no reference
+        # any other branch: no prefix, and the reference is judged as before
+        (on_branch("main", "[release-0.5] OSAC-1234: a change", ("jira/valid-reference",)), "failed"),
+        # no branch to judge by: no verdict
+        ({"title": "[release-0.5] OSAC-1234: a change"}, "pending"),
+        ({"base": "release-0.5", "title": "[release-0.5] OSAC-1234: a change"}, "pending"),
+    ],
+)
+def test_the_release_prefix_is_judged_from_the_branch_and_the_title(
+    mode: str, pull: dict[str, Any], expected: str
+) -> None:
+    from osac_ci.policy import JiraReference
+
+    assert reconcile.jira_state(pull, JiraReference(mode=mode, release_prefix=True))[0] == expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("mode", "pull", "expected"),
+    [
+        ("label", on_branch("main", "OSAC-1: x", ("jira/valid-reference",)), "passed"),
+        ("label", on_branch("main", "OSAC-1: x"), "pending"),
+        ("title", on_branch("main", "OSAC-1: x"), "passed"),
+        ("title", on_branch("main", "x"), "failed"),
+    ],
+)
+def test_a_pull_request_against_main_keeps_the_reference_rule_of_its_mode(
+    mode: str, pull: dict[str, Any], expected: str
+) -> None:
+    from osac_ci.policy import JiraReference
+
+    assert reconcile.jira_state(pull, JiraReference(mode=mode, release_prefix=True))[0] == expected  # type: ignore[arg-type]
+
+
+def test_without_the_release_prefix_setting_a_release_title_is_judged_as_before() -> None:
+    from osac_ci.policy import JiraReference
+
+    pull = on_branch("release-0.5", "[release-0.5] OSAC-1: x")
+    assert JiraReference().release_prefix is False
+    assert reconcile.jira_state(pull, JiraReference(mode="title"))[0] == "failed"  # the prefix is not a key
+    assert reconcile.jira_state(pull, JiraReference(mode="label"))[0] == "pending"
+
+
+def test_what_is_wrong_with_the_title_is_what_the_line_and_the_gate_say() -> None:
+    from osac_ci.policy import JiraReference
+
+    state, why = reconcile.jira_state(on_branch("release-0.5", "OSAC-1: x"), JiraReference(release_prefix=True))
+    assert state == "failed" and "[release-0.5]" in why
+    assert reconcile.gate(reconcile.CiState("passed"), "passed", False, state, why) == ("failed", why)
+
+
 @pytest.mark.parametrize(
     ("ci", "e2e", "jira", "expected"),
     [
@@ -1679,6 +1742,24 @@ def test_a_pull_request_without_a_jira_reference_gets_a_failed_line_and_a_failed
     assert plan.gate == "passed" and plan.gate_why == "CI and E2E and Jira reference passed"
     plan = look(api, policy_without_jira(), action=Action.ALREADY_PASSED)
     assert "Jira reference" not in checks_of(plan)
+
+
+def test_a_release_pull_request_without_its_prefix_gets_a_failed_line_that_says_what_to_write() -> None:
+    from osac_ci.policy import parse_policy
+
+    with_prefix = parse_policy(
+        "version: 1\nrepo: o/r\njira_reference: {release_prefix: true}\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n'
+    )
+    api = Api()
+    api.pull = {"title": "OSAC-7: fine on main", "labels": [], "base": {"ref": "release-0.5"}}  # type: ignore[attr-defined]
+    plan = look(api, with_prefix, action=Action.ALREADY_PASSED)
+    assert checks_of(plan)["Jira reference"][:2] == ("completed", "failure")
+    assert plan.gate == "failed" and "[release-0.5]" in plan.gate_why
+    api.pull = {"title": "[release-0.5] OSAC-7: fine", "labels": [], "base": {"ref": "release-0.5"}}  # type: ignore[attr-defined]
+    plan = look(api, with_prefix, action=Action.ALREADY_PASSED)
+    assert checks_of(plan)["Jira reference"][:2] == ("completed", "success")
+    assert plan.gate == "passed"
 
 
 def policy_without_jira() -> Any:

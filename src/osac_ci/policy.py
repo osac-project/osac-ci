@@ -400,13 +400,21 @@ class JiraReference(_Strict):
     ``label``: Prow's jira plugin checks that the title names an existing Jira issue (``OSAC-1234:``) or says
     ``NO-ISSUE:``, and sets a label on the pull request; the line is green when the label is there and waits for it
     until it is. ``title``: for a repository without Prow, the line is green when the title starts with a key or
-    ``NO-ISSUE:``, and red when it does not. The line is part of the gate."""
+    ``NO-ISSUE:``, and red when it does not. The line is part of the gate.
+
+    ``release_prefix``: a pull request against a release branch (``release-0.5``) must start its title with that
+    branch, ``[release-0.5] OSAC-1234: ...``, and one against any other branch must not start with such a prefix (see
+    ``title_rule``). Prow does not read a title with a prefix, so for a release pull request the title decides the
+    reference whatever the mode is. Off: the line judges the reference only."""
 
     check: str = Field(default="Jira reference", min_length=1, max_length=100, description="Name of the line")
     mode: Literal["label", "title"] = "label"
     label: str = Field(default="jira/valid-reference", min_length=1, max_length=100)
     title_pattern: str = Field(
         default=r"(NO-ISSUE|[A-Z][A-Z0-9]*-[0-9]+): ", description="With mode title: what the title must start with"
+    )
+    release_prefix: bool = Field(
+        default=False, description="A release pull request names its branch in the title, any other has no such prefix"
     )
 
     @field_validator("title_pattern")
