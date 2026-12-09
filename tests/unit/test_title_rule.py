@@ -67,6 +67,13 @@ def test_a_release_pull_request_that_breaks_the_rule_says_what_to_write(base: st
     assert verdict.reference_in_title
 
 
+@pytest.mark.parametrize("title", ["[release-0.5]OSAC-1: fix", "[release-0.5]", "[release-0.5]  OSAC-1: fix"])
+def test_a_prefix_on_another_branch_fails_whatever_follows_it(title: str) -> None:
+    verdict = check_title("main", title)
+    assert not verdict.ok
+    assert "remove the prefix" in verdict.why
+
+
 def test_a_prefix_on_a_pull_request_against_main_fails_and_names_both_ways_out() -> None:
     verdict = check_title("main", "[release-0.5] OSAC-1234: fix")
     assert not verdict.ok
