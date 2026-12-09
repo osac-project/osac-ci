@@ -22,7 +22,7 @@ TITLE_MAX = 300  # a longer title is cut before it is matched, so the match stay
 
 RELEASE_BRANCH = re.compile(r"release-[0-9]+\.[0-9]+")
 _REFERENCE = r"(?:NO-ISSUE|[A-Z][A-Z0-9]*-[0-9]+)"
-_PREFIX = re.compile(r"\[(release-[0-9]+\.[0-9]+)\] ")
+_PREFIX = re.compile(r"\[(release-[0-9]+\.[0-9]+)\]")  # the marker alone: what follows it is judged apart
 _REFERENCE_AFTER_PREFIX = re.compile(rf"\[release-[0-9]+\.[0-9]+\] {_REFERENCE}: ")
 
 
@@ -58,7 +58,7 @@ def check_title(base: str, title: str) -> TitleVerdict:
             f"start the title with {expected.strip()}",
             reference_in_title=True,
         )
-    if prefix is None:
+    if prefix is None or not title.startswith(expected):  # also a marker with no space after it
         return TitleVerdict(
             False,
             f"A pull request against {base} starts its title with {expected.strip()}, "
