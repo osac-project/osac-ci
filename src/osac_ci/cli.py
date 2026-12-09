@@ -53,6 +53,7 @@ from osac_ci.replay import load_explained, render, replay, to_json
 from osac_ci.report import build_report, write_all
 from osac_ci.rules_page import render_rules
 from osac_ci.stale import StaleRules
+from osac_ci.title_rule import check_title
 
 TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN")
 COMMENT_ENV = "OSAC_CI_COMMENT"  # the comment text; it is user input, so it never travels on the command line
@@ -606,6 +607,13 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument("--number", type=int, help="the pull request (a workflow of a pull request)")
     which.add_argument("--head-ref", help="the branch of the entry (github.event.merge_group.head_ref)")
 
+    ctitle = sub.add_parser(
+        "check-title",
+        help="judge the branch prefix of a pull request title, [release-X.Y] for a release branch (prints JSON)",
+    )
+    ctitle.add_argument("--base", required=True, help="the branch the pull request is against")
+    ctitle.add_argument("--title", required=True, help="the title of the pull request")
+
     fentry = sub.add_parser(
         "fast-track-entry", help="write the E2E check of a merge queue entry that is not tested (a fast track)"
     )
@@ -1007,6 +1015,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: fast-track-check failed: {exc}", file=sys.stderr)
             return 3
         print(json.dumps(fast_track.outputs(found)))
+        return 0
+
+    if args.command == "check-title":
+        verdict = check_title(args.base, args.title)
+        print(json.dumps(dataclasses.asdict(verdict)))
         return 0
 
     if args.command == "fast-track-entry":
