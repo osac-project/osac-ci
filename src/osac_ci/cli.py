@@ -53,6 +53,7 @@ from osac_ci.replay import load_explained, render, replay, to_json
 from osac_ci.report import build_report, write_all
 from osac_ci.rules_page import render_rules
 from osac_ci.stale import StaleRules
+from osac_ci.title_rule import check_title
 
 TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN")
 COMMENT_ENV = "OSAC_CI_COMMENT"  # the comment text; it is user input, so it never travels on the command line
@@ -569,6 +570,34 @@ def _parser() -> argparse.ArgumentParser:
     fci.add_argument("--number", type=int, required=True, help="the pull request")
     fci.add_argument("--run-url", default="", help="link of the workflow run, the details link of the check")
 
+    serve = sub.add_parser("serve", help="run Autopilot as a service: the webhook endpoint, the workers and the sweep")
+    serve.add_argument("--config", type=Path, required=True, help="the service's configuration (YAML)")
+    serve.add_argument(
+        "--token-env",
+        default="",
+        help="read only, for a local trial: the environment variable of a person's token to use instead of the app",
+    )
+
+    hist = sub.add_parser("history", help="read the Autopilot service's history log (a directory of JSONL files)")
+    hist.add_argument("--path", type=Path, required=True, help="the history directory of the service")
+    hist.add_argument("--repo", help="owner/name (default: every repository)")
+    hist.add_argument(
+        "--since", default="", help="only records from this UTC time on, such as 2026-12-01 or 2026-12-01T10:00"
+    )
+    hist.add_argument("--pr", type=int, help="only this pull request (show)")
+    hist.add_argument(
+        "what", choices=["summary", "show"], help="summary: counts and per-job failures; show: the records"
+    )
+
+    aplan = sub.add_parser(
+        "autopilot-plan",
+        help="look at one pull request as the service would and print what it would do (reads only; uses GH_TOKEN)",
+    )
+    aplan.add_argument("--repo", required=True, help="owner/name")
+    aplan.add_argument("--number", type=int, required=True, help="the pull request")
+    aplan.add_argument("--policy-path", default=".github/e2e-policy.yml", help="the policy in the repository")
+    aplan.add_argument("--ci-workflow", default="ci.yml", help="the workflow of the cheap jobs")
+
     fcheck = sub.add_parser(
         "fast-track-check",
         help="say whether a pull request, or the pull request of a merge queue entry, is fast-tracked (prints JSON)",
@@ -577,6 +606,13 @@ def _parser() -> argparse.ArgumentParser:
     which = fcheck.add_mutually_exclusive_group(required=True)
     which.add_argument("--number", type=int, help="the pull request (a workflow of a pull request)")
     which.add_argument("--head-ref", help="the branch of the entry (github.event.merge_group.head_ref)")
+
+    ctitle = sub.add_parser(
+        "check-title",
+        help="judge the branch prefix of a pull request title, [release-X.Y] for a release branch (prints JSON)",
+    )
+    ctitle.add_argument("--base", required=True, help="the branch the pull request is against")
+    ctitle.add_argument("--title", required=True, help="the title of the pull request")
 
     fentry = sub.add_parser(
         "fast-track-entry", help="write the E2E check of a merge queue entry that is not tested (a fast track)"
@@ -927,6 +963,46 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Fast track: {said}")
         return 0
 
+    if args.command == "serve":
+        from osac_ci.service.config import ConfigError
+        from osac_ci.service.server import serve as serve_forever
+
+        try:
+            token = os.environ.get(args.token_env, "") if args.token_env else ""
+            if args.token_env and not token:
+                print(f"error: {args.token_env} is not set", file=sys.stderr)
+                return 2
+            return serve_forever(args.config, token)
+        except ConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "history":
+        from osac_ci.service.history import all_records, summary
+
+        records = [r for r in all_records(args.path, args.repo) if str(r.get("ts") or "") >= args.since]
+        if args.what == "summary":
+            print(json.dumps(summary(records), indent=2))
+        else:
+            for record in records:
+                if args.pr is None or record.get("pr") == args.pr:
+                    print(json.dumps(record, separators=(",", ":")))
+        return 0
+
+    if args.command == "autopilot-plan":
+        from osac_ci.service.config import Repo
+        from osac_ci.service.reconcile import read_policy, reconcile
+
+        try:
+            client = build_client()
+            settings = Repo(policy=args.policy_path, ci_workflow=args.ci_workflow)
+            plan = reconcile(client, args.repo, args.number, read_policy(client, args.repo, settings.policy), settings)
+        except (GitHubError, KeyError, PolicyError, ValueError) as exc:
+            print(f"error: autopilot-plan failed: {exc}", file=sys.stderr)
+            return 3
+        print(json.dumps(plan.as_dict(), indent=2))
+        return 0
+
     if args.command == "fast-track-check":
         try:
             client = build_client()
@@ -939,6 +1015,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: fast-track-check failed: {exc}", file=sys.stderr)
             return 3
         print(json.dumps(fast_track.outputs(found)))
+        return 0
+
+    if args.command == "check-title":
+        verdict = check_title(args.base, args.title)
+        print(json.dumps(dataclasses.asdict(verdict)))
         return 0
 
     if args.command == "fast-track-entry":
