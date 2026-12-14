@@ -4,6 +4,7 @@ failure does (nothing to the health of the service)."""
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import io
 import json
 import urllib.error
@@ -198,6 +199,15 @@ def test_a_refusal_an_unreachable_service_and_a_strange_answer_are_cost_errors_t
 
     with pytest.raises(cost.CostError, match="could not be read"):
         reader(down)
+
+    class Cut(Raw):
+        def read(self, *_a: Any) -> bytes:
+            raise http.client.IncompleteRead(b"{", 100)
+
+    with pytest.raises(cost.CostError, match="could not be read .IncompleteRead"):
+        reader(lambda *_a, **_k: Cut({}))  # an answer cut off is neither an OSError nor a ValueError
+    with pytest.raises(cost.CostError, match="no credentials from the task role .IncompleteRead"):
+        cost.credentials({"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/abc"}, lambda *_a, **_k: Cut({}))
     with pytest.raises(cost.CostError, match="not an object"):
         reader(lambda *_a, **_k: Raw([1, 2]))
     with pytest.raises(cost.CostError, match="could not be read"):

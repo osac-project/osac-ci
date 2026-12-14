@@ -851,6 +851,9 @@ class Api:
         self.calls: list[str] = []
         self.dispatch_status = 204
         self.main_checks: list[dict[str, Any]] = []  # jobs on the default branch's head commit (runs by dispatch)
+        self.older_tips: dict[
+            str, list[dict[str, Any]]
+        ] = {}  # earlier heads of the branch, newest first, and their jobs
         self.run_by_id: dict[int, dict[str, Any]] = {}
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
@@ -859,11 +862,19 @@ class Api:
             return Response(200, {"default_branch": "trunk"}, {})
         if method == "GET" and path == "/repos/o/r/pulls/7":
             return Response(200, getattr(self, "pull", {"title": "OSAC-1: x", "labels": []}), {})
-        if method == "GET" and path == "/repos/o/r/commits/trunk":
-            return Response(200, {"sha": MAIN}, {})
+        if method == "GET" and path == "/repos/o/r/commits":
+            assert (params or {}).get("sha") == "trunk"
+            tips = [{"sha": MAIN}, *({"sha": sha} for sha in self.older_tips)]
+            return Response(200, tips[: int((params or {}).get("per_page", "30"))], {})
         if method == "GET" and path == f"/repos/o/r/commits/{MAIN}/check-runs":
             assert (params or {}).get("app_id") == "15368"
             return Response(200, {"check_runs": self.main_checks}, {})
+        if (
+            method == "GET"
+            and path.startswith("/repos/o/r/commits/")
+            and path.removesuffix("/check-runs") in {f"/repos/o/r/commits/{sha}" for sha in self.older_tips}
+        ):
+            return Response(200, {"check_runs": self.older_tips[path.split("/")[5]]}, {})
         if method == "GET" and path.startswith("/repos/o/r/actions/runs/") and path.rsplit("/", 1)[1].isdigit():
             return Response(200, self.run_by_id[int(path.rsplit("/", 1)[1])], {})
         if path == "/repos/o/r/actions/workflows/ci.yml/runs":
@@ -1522,6 +1533,34 @@ def test_a_dispatched_run_the_list_does_not_show_yet_is_found_on_the_default_bra
     api.run_by_id[90]["path"] = ".github/workflows/other.yml"  # another workflow's run of the same name is not ours
     assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
     api.run_by_id[90].update(path=".github/workflows/e2e.yml", event="push")
+    assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
+
+
+def test_a_dispatched_run_is_found_after_a_merge_moved_the_head_of_the_default_branch() -> None:
+    """The jobs of a run are checks of the commit it was dispatched on; a merge a minute later is the new head."""
+    api = Api()
+    title = f"Autopilot E2E · #7 · {SHA}"
+    before, older = "e" * 40, "f" * 40
+    api.main_checks = []  # nothing of ours on the new head
+    api.older_tips = {
+        before: [{"name": "alpha", "status": "in_progress", "conclusion": "",
+                  "html_url": "https://github.com/o/r/actions/runs/90/job/1"}],
+        older: [],
+    }  # fmt: skip
+    api.run_by_id = {90: {"id": 90, "event": "workflow_dispatch", "path": ".github/workflows/e2e.yml",
+                          "display_title": title, "status": "in_progress", "html_url": "https://r/90"}}  # fmt: skip
+    run = reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml")  # type: ignore[arg-type]
+    assert run is not None and run.id == 90 and set(run.jobs) == {"alpha"}
+    # only the newest few commits are searched: a run further back is not reached
+    far = [
+        {
+            "name": "alpha",
+            "status": "queued",
+            "conclusion": "",
+            "html_url": "https://github.com/o/r/actions/runs/90/job/1",
+        }
+    ]
+    api.older_tips = {"e" * 40: [], "a" * 40: [], "b" * 40: far}
     assert reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml") is None  # type: ignore[arg-type]
 
 

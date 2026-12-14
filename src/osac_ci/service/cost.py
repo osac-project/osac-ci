@@ -22,6 +22,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import urllib.error
@@ -111,7 +112,7 @@ def credentials(
             return Credentials(
                 str(found["AccessKeyId"]), str(found["SecretAccessKey"]), str(found.get("Token") or ""), when
             )
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as exc:  # a cut-off answer is one of them
             raise CostError(f"no credentials from the task role ({type(exc).__name__})") from exc
     if environ.get("AWS_ACCESS_KEY_ID") and environ.get("AWS_SECRET_ACCESS_KEY"):
         return Credentials(
@@ -188,7 +189,7 @@ def read(
             with contextlib.suppress(ValueError, OSError):
                 detail = str(json.loads(exc.read()).get("__type", "")).rsplit("#", 1)[-1]
             raise CostError(f"Cost Explorer answered HTTP {exc.code} {detail}".strip()) from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise CostError(f"Cost Explorer could not be read ({type(exc).__name__})") from exc
         if not isinstance(page, dict):
             raise CostError("Cost Explorer answered something that is not an object")

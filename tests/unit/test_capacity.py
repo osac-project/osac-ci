@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import io
 import json
 import urllib.error
@@ -94,6 +95,20 @@ def test_the_task_says_what_it_has_and_what_its_containers_use_of_it() -> None:
     assert use.memory_used == 150_000_000, "the file cache that can be dropped is not counted"
     assert (use.revision, use.image) == ("18", "1efea8689522")
     assert use.started == dt.datetime(2026, 12, 7, 19, 24, 37, tzinfo=dt.UTC).timestamp()
+
+
+def test_an_answer_cut_off_is_a_capacity_error_like_any_other_unreadable_answer() -> None:
+    class Cut(Raw):
+        def read(self, *_a: Any) -> bytes:
+            raise http.client.IncompleteRead(b"{", 100)
+
+    def cut(*_a: Any, **_k: Any) -> Raw:
+        return Cut()
+
+    with pytest.raises(capacity.CapacityError, match="could not be read .IncompleteRead"):
+        capacity.task(ENV, cut)
+    with pytest.raises(capacity.CapacityError, match="could not be read .IncompleteRead"):
+        capacity.service(ENV, get_credentials=credentials, opener=cut, clock=lambda: NOW)
 
 
 def test_outside_ecs_nothing_is_asked() -> None:

@@ -370,16 +370,29 @@ def covers(run: E2eRun, required: Sequence[str]) -> bool:
     return all(name in run.jobs and run.jobs[name][1] != "skipped" for name in required)
 
 
+COMMITS_LOOKED_AT = 3  # how many of the newest commits of the default branch are searched for a run just dispatched
+_TIP = re.compile(r"[0-9a-f]{40}")
+
+
 def _run_from_checks(client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool]) -> E2eRun | None:
     """A run the list of runs does not show yet (it can be minutes behind, also for a run just dispatched). A run of
-    ``workflow_dispatch`` is on the default branch, so its jobs are check runs of GitHub Actions on that branch's head
-    commit, which are there at once: each names its run, and the run is read by its id."""
+    ``workflow_dispatch`` is on the default branch, so its jobs are check runs of GitHub Actions on the commit that was
+    the head of that branch when it was dispatched, which are there at once: each names its run, and the run is read by
+    its id. A merge can have moved the head since, so the newest few commits are searched, the newest first."""
     repo = check_repo(repo)
     branch = str(get(client, f"/repos/{repo}").get("default_branch") or "main")
-    head = get(client, f"/repos/{repo}/commits/{quote(branch, safe='')}")
-    sha = str(head.get("sha") or "") if isinstance(head, Mapping) else ""
-    if not sha:
-        return None
+    tips = get(client, f"/repos/{repo}/commits", {"sha": branch, "per_page": str(COMMITS_LOOKED_AT)})
+    shas = [str(c.get("sha") or "") for c in tips if isinstance(c, Mapping)] if isinstance(tips, list) else []
+    for sha in [s for s in shas if _TIP.fullmatch(s)]:
+        found = _dispatched_on(client, repo, sha, workflow, named)
+        if found is not None:
+            return found
+    return None
+
+
+def _dispatched_on(
+    client: GitHubClient, repo: str, sha: str, workflow: str, named: Callable[[str], bool]
+) -> E2eRun | None:
     by_run: dict[int, list[Mapping[str, Any]]] = {}
     for check in recent_checks(client, repo, sha):
         found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))

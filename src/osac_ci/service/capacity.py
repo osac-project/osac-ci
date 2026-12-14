@@ -13,6 +13,7 @@ A read that fails leaves its numbers out; it never touches the health of the ser
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import json
 import os
 import urllib.error
@@ -61,7 +62,8 @@ def _json(opener: Callable[..., Any], request: urllib.request.Request, timeout: 
             answer = json.loads(raw.read())
     except urllib.error.HTTPError as exc:
         raise CapacityError(f"ECS answered HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+        # http.client.IncompleteRead (an answer cut off) is neither an OSError nor a ValueError
         raise CapacityError(f"ECS could not be read ({type(exc).__name__})") from exc
     if not isinstance(answer, Mapping):
         raise CapacityError("ECS answered something that is not an object")
