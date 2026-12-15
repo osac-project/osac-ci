@@ -450,6 +450,24 @@ an approval that counts) puts the pull request in the queue as soon as GitHub al
 tested is left alone; it is planned again when it is rebuilt. It does not approve the pull request: the review the repository
 requires is still needed to enter the queue.
 
+## The title of a pull request against a release branch (`check-title`)
+
+A pull request against `release-X.Y` must start its title with `[release-X.Y] ` and a Jira reference (`OSAC-1234:` or
+`NO-ISSUE:`); a pull request against any other branch must not start with a release marker (`osac-ci check-title`,
+`title_rule.py`). Prow's jira plugin does not read a title that starts with a marker, so a release pull request never gets
+the label `jira/valid-reference`: for those the title decides the reference. The caller runs the action in its Jira
+reference job, before it looks at the label, and skips the label check when `reference-in-title` is `true`:
+
+```yaml
+      - uses: osac-project/osac-ci/.github/actions/check-title@<sha>
+        id: title
+        with:
+          base: ${{ github.event.pull_request.base.ref }}
+          title: ${{ github.event.pull_request.title }}
+```
+
+The action needs no token and fails with the reason (what to write instead) when the title does not fit.
+
 ## Running service jobs from osac-ci for another repository
 
 A repository does not have to carry the workflows that only keep things in order. Two run from osac-ci itself, for the
