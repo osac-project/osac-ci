@@ -1,0 +1,47 @@
+---
+name: Check the title of a pull request against its branch
+description: >-
+  Fail when the title of a pull request does not fit the branch it is against: a pull request against release-X.Y starts
+  its title with "[release-X.Y] " and a Jira reference, and any other pull request carries no release prefix (see
+  title_rule.py). Called from the Jira reference check of a repository, pinned to a commit, like the other actions.
+
+# The title is text anyone can write, so it reaches the shell only through an environment variable, never through the
+# script text. The action reads nothing from GitHub and needs no token.
+inputs:
+  base:
+    description: The branch the pull request is against (`github.event.pull_request.base.ref`)
+    required: true
+  title:
+    description: The title of the pull request (`github.event.pull_request.title`)
+    required: true
+
+outputs:
+  reference-in-title:
+    description: >-
+      "true" when the branch is a release branch, so the title is the only place the Jira reference can be judged (Prow
+      does not read a title that starts with a prefix); "false" when the label of Prow decides
+    value: ${{ steps.ask.outputs.reference-in-title }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      shell: bash
+      run: pipx install uv==0.11.21
+    - name: Ask
+      id: ask
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        TITLE: ${{ inputs.title }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        root="$ACTION_PATH/../../.."
+        verdict=$(uv run --locked --project "$root" osac-ci check-title --base="$BASE" --title="$TITLE")
+        echo "reference-in-title=$(jq -r '.reference_in_title' <<<"$verdict")" >> "$GITHUB_OUTPUT"
+        if [ "$(jq -r '.ok' <<<"$verdict")" != true ]; then
+          echo "::error title=Title of the pull request::$(jq -r '.why' <<<"$verdict")"
+          exit 1
+        fi
+        echo "$(jq -r '.why' <<<"$verdict")"
