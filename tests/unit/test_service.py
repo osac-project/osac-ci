@@ -1017,6 +1017,40 @@ def test_a_closed_pull_request_gets_nothing(policy: Any) -> None:
     assert api.calls == []
 
 
+def gone_branch(state: str) -> tuple[Api, Any]:
+    api = Api()
+    api.pull = {"state": state, "title": "OSAC-1: x", "labels": [], "head": {"sha": SHA}, "draft": False}
+
+    def fetch(_client: Any, _policy: Any, _repo: str, _number: int, *, org_client: Any) -> Inputs:
+        raise GitHubError(404, "GET /repos/o/r/branches/release-0.5")
+
+    return api, fetch
+
+
+def test_a_closed_pull_request_whose_base_branch_is_gone_is_closed_not_an_error(policy: Any) -> None:
+    api, fetch = gone_branch("closed")
+    plan = reconcile.reconcile(api, "o/r", 7, policy, Repo(), app_id="123", fetch=fetch)  # type: ignore[arg-type]
+    assert plan.head_sha == SHA and plan.checks == () and plan.start == ()
+    assert plan.decision == Action.SKIP_CLOSED.value and not plan.open
+
+
+def test_an_open_pull_request_whose_base_branch_cannot_be_read_is_still_an_error(policy: Any) -> None:
+    api, fetch = gone_branch("open")
+    with pytest.raises(GitHubError, match="404"):
+        reconcile.reconcile(api, "o/r", 7, policy, Repo(), app_id="123", fetch=fetch)  # type: ignore[arg-type]
+
+
+def test_a_failure_that_is_not_a_missing_branch_is_not_taken_for_a_closed_pull_request(policy: Any) -> None:
+    api, _ = gone_branch("closed")
+
+    def fetch(_client: Any, _policy: Any, _repo: str, _number: int, *, org_client: Any) -> Inputs:
+        raise GitHubError(502, "GET /repos/o/r/pulls/7")
+
+    with pytest.raises(GitHubError, match="502"):
+        reconcile.reconcile(api, "o/r", 7, policy, Repo(), app_id="123", fetch=fetch)  # type: ignore[arg-type]
+    assert "GET /repos/o/r/pulls/7" not in api.calls, "the pull request is not read again for another failure"
+
+
 def test_a_start_that_github_refuses_writes_no_check(policy: Any) -> None:
     api = Api()
     api.dispatch_status = 422

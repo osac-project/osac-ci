@@ -513,6 +513,23 @@ def actions_of(checks: Sequence[Check], start: Sequence[str]) -> tuple[str, ...]
     return tuple(said)
 
 
+def closed_plan(repo: str, number: int, head_sha: str, draft: bool, action: str) -> Plan:
+    closed = "the pull request is closed"
+    return Plan(
+        repo, number, head_sha, False, draft, CiState("none"), "none", closed, "pending", closed, action, (), (),
+    )  # fmt: skip
+
+
+def closed_without_branch(client: GitHubClient, repo: str, number: int) -> Plan | None:
+    """The plan of a closed pull request whose base branch could not be read, or ``None`` when it is open."""
+    pull = get(client, f"/repos/{repo}/pulls/{number}")
+    if pull.get("state") == "open":
+        return None
+    head = pull.get("head")
+    sha = str(head.get("sha", "")) if isinstance(head, Mapping) else ""
+    return closed_plan(repo, number, sha, bool(pull.get("draft")), Action.SKIP_CLOSED.value)
+
+
 def reconcile(
     client: GitHubClient,
     repo: str,
@@ -526,17 +543,21 @@ def reconcile(
     decide_fn: Callable[[Inputs], Decision] = decide,
 ) -> Plan:
     repo = check_repo(repo)
-    inputs = fetch(client, policy, repo, number, org_client=client)
+    try:
+        inputs = fetch(client, policy, repo, number, org_client=client)
+    except GitHubError as error:
+        # Reading the pull request needs its base branch, and a closed pull request can outlive that branch (a release
+        # branch taken down): there is nothing to judge then, so it is not an error. An open one still is.
+        gone = closed_without_branch(client, repo, number) if error.status == 404 else None
+        if gone is None:
+            raise
+        return gone
     # The checks the service writes itself are not requirements to wait for: the E2E would wait for the gate, which
     # waits for the E2E (and a failed gate would block a re-run for good).
     inputs = replace(inputs, cheap=tuple(r for r in inputs.cheap if r.context not in (GATE, E2E_SUM)))
     decision = decide_fn(inputs)
     if inputs.state != "open":
-        closed = "the pull request is closed"
-        return Plan(
-            repo, number, inputs.head_sha, False, inputs.draft, CiState("none"), "none", closed, "pending", closed,
-            decision.action.value, (), (),
-        )  # fmt: skip
+        return closed_plan(repo, number, inputs.head_sha, inputs.draft, decision.action.value)
     sha = inputs.head_sha
     ci = ci_state(client, repo, sha, settings.ci_workflow, settings.ci_sum_job)
     own: Mapping[str, Existing] = own_checks(client, repo, sha, app_id) if app_id else {}
