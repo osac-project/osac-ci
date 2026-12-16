@@ -29,6 +29,7 @@ from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
 from osac_ci.service.merges import PASSING, REV, VERDICTS, Merge, Merged, MergeLog, read_merge, results_on
 from osac_ci.service.meter import Meter, Metered
+from osac_ci.service.notify import KINDS as FAILURE_KINDS
 from osac_ci.service.notify import Failure, Slack, failure_of, message
 from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
@@ -144,6 +145,7 @@ class Service:
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._slack = slack
         self.queue_failures: Counter[tuple[str, str]] = Counter()  # failed queue entries by (repository, kind of job)
+        self.failed_entries: Counter[str] = Counter()  # failed queue entries by repository, each counted once
         self.slack_posts: Counter[str] = Counter()  # the messages to Slack by result: sent | failed
         self._told: OrderedDict[str, None] = OrderedDict()  # failed entries told in this process
         self._raw_say = say
@@ -272,12 +274,22 @@ class Service:
         return "\n".join(lines) + "\n"
 
     def _queue_failure_lines(self) -> list[str]:
-        """The failed queue entries since the start, by repository and kind of job (an entry that failed in two kinds
-        counts in both), and the messages to Slack by result. The pull request and the job are in the log and the
-        history, not in the labels: they would make a series for every one."""
-        lines = ["# TYPE autopilot_queue_failures_total counter"]
-        for (repo, kind), n in sorted(self.queue_failures.items()):
-            lines.append(f'autopilot_queue_failures_total{{repo="{_label(repo)}",kind="{kind}"}} {n}')
+        """The failed queue entries since the start: each once by repository, and by kind of job (an entry that failed in
+        two kinds counts in both). Every repository and kind is there from the start, at 0, so that a graph counts the
+        first failure too. The messages to Slack by result. The pull request and the job are in the log and the history,
+        not in the labels: they would make a series for every one."""
+        repos = sorted(self.config.repos)
+        lines = ["# TYPE autopilot_queue_failed_entries_total counter"]
+        lines += [
+            f'autopilot_queue_failed_entries_total{{repo="{_label(r)}"}} {self.failed_entries.get(r, 0)}' for r in repos
+        ]
+        lines += ["# TYPE autopilot_queue_failures_total counter"]
+        for repo in repos:
+            for kind in FAILURE_KINDS:
+                lines.append(
+                    f'autopilot_queue_failures_total{{repo="{_label(repo)}",kind="{kind}"}} '
+                    f"{self.queue_failures.get((repo, kind), 0)}"
+                )
         lines += ["# TYPE autopilot_slack_messages_total counter"]
         lines += [
             f'autopilot_slack_messages_total{{result="{r}"}} {self.slack_posts.get(r, 0)}' for r in ("sent", "failed")
@@ -834,6 +846,7 @@ class Service:
         failure = failure_of(plan, repo)
         if failure is None or not self._first_failure(repo, failure):
             return
+        self.failed_entries[repo] += 1
         for kind in failure.kinds:
             self.queue_failures[(repo, kind)] += 1
         data = failure.as_data()

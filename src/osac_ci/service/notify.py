@@ -28,6 +28,7 @@ FAILED = frozenset(
     {"failure", "timed_out", "startup_failure"}
 )  # "cancelled" is what the service itself does to the rest
 SEND_TIMEOUT = 10.0
+KINDS = ("unit", "integration", "e2e", "other", "unknown")  # every kind a failure can have: /metrics lists each at 0
 JOBS_SHOWN = 8  # more than this in one message is "and N more"; all of them are in the log
 
 

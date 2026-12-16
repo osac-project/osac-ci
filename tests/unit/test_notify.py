@@ -285,6 +285,16 @@ def test_the_numbers_of_the_failures_are_in_the_metrics(tmp_path: Path) -> None:
     assert 'autopilot_queue_failures_total{repo="o/r",kind="e2e"} 1' in text
     assert 'autopilot_slack_messages_total{result="sent"} 1' in text
     assert 'autopilot_slack_messages_total{result="failed"} 0' in text
+    assert 'autopilot_queue_failed_entries_total{repo="o/r"} 1' in text, "one entry, though it failed in three kinds"
+    assert 'autopilot_queue_failed_entries_total{repo="o/other"} 0' in text
+
+
+def test_every_repository_and_kind_is_there_from_the_start_at_zero(tmp_path: Path) -> None:
+    """A counter that appears at 1 has no 0 before it, so a graph of its increase misses the first failure."""
+    text = start(tmp_path, entry(ended=()), None, []).metrics()
+    for repo in ("o/r", "o/other"):
+        for kind in notify.KINDS:
+            assert f'autopilot_queue_failures_total{{repo="{repo}",kind="{kind}"}} 0' in text
 
 
 def test_the_notify_section_names_only_repositories_the_service_serves() -> None:
