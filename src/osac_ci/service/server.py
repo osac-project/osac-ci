@@ -274,10 +274,10 @@ class Service:
         return "\n".join(lines) + "\n"
 
     def _queue_failure_lines(self) -> list[str]:
-        """The failed queue entries since the start: each once by repository, and by kind of job (an entry that failed in
-        two kinds counts in both). Every repository and kind is there from the start, at 0, so that a graph counts the
-        first failure too. The messages to Slack by result. The pull request and the job are in the log and the history,
-        not in the labels: they would make a series for every one."""
+        """The failed queue entries since the start: each once by repository, and by kind of job (an entry that failed
+        in two kinds counts in both). Every repository and kind is there from the start, at 0, so that a graph counts
+        the first failure too. The messages to Slack by result. The pull request and the job are in the log and the
+        history, not in the labels: they would make a series for every one."""
         repos = sorted(self.config.repos)
         lines = ["# TYPE autopilot_queue_failed_entries_total counter"]
         lines += [
