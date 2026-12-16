@@ -29,6 +29,7 @@ from osac_ci.service.flakes import FAIL, judge, recovered, section
 from osac_ci.service.history import FileSink, History
 from osac_ci.service.merges import PASSING, REV, VERDICTS, Merge, Merged, MergeLog, read_merge, results_on
 from osac_ci.service.meter import Meter, Metered
+from osac_ci.service.notify import Failure, Slack, failure_of, message
 from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import E2E_SUM, GATE, CiState, Policies, apply, gate, read_run, reconcile
@@ -127,6 +128,7 @@ class Service:
         say: Callable[..., None] = log,
         clock: Callable[[], float] | None = None,
         cost_fn: Callable[[], costs.CostSnapshot] | None = None,
+        slack: Slack | None = None,
     ) -> None:
         self.meter = Meter(clock or time.time)
         self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
@@ -140,6 +142,10 @@ class Service:
         self._tasks: capacity.ServiceState | None = None  # the last good count of the tasks of the service
         self._capacity_failed: dict[str, str] = {}  # by what was read: the failure said, so that it is said once
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
+        self._slack = slack
+        self.queue_failures: Counter[tuple[str, str]] = Counter()  # failed queue entries by (repository, kind of job)
+        self.slack_posts: Counter[str] = Counter()  # the messages to Slack by result: sent | failed
+        self._told: OrderedDict[str, None] = OrderedDict()  # failed entries told in this process
         self._raw_say = say
         self._now = clock or time.time
         self._policies = policies or Policies()
@@ -256,6 +262,7 @@ class Service:
         ]  # fmt: skip
         lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
         lines += self._merge_lines()
+        lines += self._queue_failure_lines()
         lines += self._cost_lines()
         lines += self._memory_lines()
         lines += self._capacity_lines()
@@ -263,6 +270,19 @@ class Service:
         lines += ["# TYPE autopilot_rate_remaining gauge"]
         lines += [f'autopilot_rate_remaining{{owner="{o}"}} {n}' for o, n in left if n is not None]
         return "\n".join(lines) + "\n"
+
+    def _queue_failure_lines(self) -> list[str]:
+        """The failed queue entries since the start, by repository and kind of job (an entry that failed in two kinds
+        counts in both), and the messages to Slack by result. The pull request and the job are in the log and the
+        history, not in the labels: they would make a series for every one."""
+        lines = ["# TYPE autopilot_queue_failures_total counter"]
+        for (repo, kind), n in sorted(self.queue_failures.items()):
+            lines.append(f'autopilot_queue_failures_total{{repo="{_label(repo)}",kind="{kind}"}} {n}')
+        lines += ["# TYPE autopilot_slack_messages_total counter"]
+        lines += [
+            f'autopilot_slack_messages_total{{result="{r}"}} {self.slack_posts.get(r, 0)}' for r in ("sent", "failed")
+        ]
+        return lines
 
     def merge_log(self) -> MergeLog:
         return self.history.merge_log if self.history is not None else self._own_merges
@@ -791,12 +811,54 @@ class Service:
             self._branches[repo] = (branch, self._now())
         return branch
 
+    def _first_failure(self, repo: str, failure: Failure) -> bool:
+        """Whether this failed entry is new: not told in this process, and not in the history (which outlives it)."""
+        key = f"queue-failure:{failure.sha}"
+        with self._lock:
+            if key in self._told:
+                return False
+            self._told[key] = None
+            while len(self._told) > LOOKUPS_KEPT:
+                self._told.popitem(last=False)
+        try:
+            if self.history is not None and self.history.keeps("observations") and self.history.has(repo, key):
+                return False
+        except Exception as exc:  # noqa: BLE001 - the history is a record: its failure must not stop the look
+            self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+        return True
+
+    def _queue_failure(self, repo: str, plan: Any) -> None:
+        """What a failed queue entry is told as: counted by kind of job, said in the log and recorded in the history
+        (what failed and why, once), and sent to Slack when the repository asks for it. It never stops the look, and it
+        is the same whether the repository is dry or not: it writes nothing to GitHub."""
+        failure = failure_of(plan, repo)
+        if failure is None or not self._first_failure(repo, failure):
+            return
+        for kind in failure.kinds:
+            self.queue_failures[(repo, kind)] += 1
+        data = failure.as_data()
+        self._say("queue-failure", repo=repo, pr=failure.pr, entry=failure.sha[:12], **data)
+        if self.history is not None:
+            try:
+                self.history.observe(
+                    repo, "queue-failure", failure.pr, failure.sha, f"queue-failure:{failure.sha}", data
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
+        if self._slack is None or not self.config.notifies(repo):
+            return
+        problem = self._slack.send(message(failure))
+        self.slack_posts["failed" if problem else "sent"] += 1
+        if problem:
+            self._say("slack-error", repo=repo, pr=failure.pr, error=problem)
+
     def _entry(self, repo: str, sha: str) -> None:
         settings = self.config.repos[repo]
         client = OneLook(self._clients.client_for(repo))
         policy = self._policies.get(client, repo, settings.policy)
         branch = self.default_branch(repo)
         plan = self._reconcile_entry(client, repo, sha, policy, settings, app_id=self.config.app.id, branch=branch)
+        self._queue_failure(repo, plan)
         if self.config.is_dry(repo):
             self._say("entry-plan", dry_run=True, **plan.as_dict())
             self._remember_entry(repo, plan, ())
@@ -971,7 +1033,11 @@ def serve(config_path: Path, token: str = "") -> int:
             config.app.id, config.app.key_file, http=lambda secret: ConditionalClient(HttpClient(secret), cache)
         )
     )
-    service = Service(config, read_secret(config.webhook_secret_file), clients)
+    try:
+        slack = Slack(read_secret(config.notify.slack_webhook_file).decode()) if config.notify else None
+    except ValueError as exc:  # not a Slack address: say so now, not at the first failure
+        raise ConfigError(f"notify.slack_webhook_file: {exc}") from exc
+    service = Service(config, read_secret(config.webhook_secret_file), clients, slack=slack)
     service.etags = cache
     start_workers(service.dirty, config.workers, service.handle, service.failed)
     stop = threading.Event()

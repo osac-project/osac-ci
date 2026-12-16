@@ -24,6 +24,12 @@ Parameters:
   WebhookSecretArn:
     Type: String
     Description: Secrets Manager secret holding the webhook secret
+  SlackWebhookSecretArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Secrets Manager secret holding the Slack incoming webhook address for the message about a failed merge queue entry
+      (the service's `notify` section names the file it is written to). Empty: no message.
   ServiceConfig:
     Type: String
     Description: The service's configuration (YAML), see config.example.yml; file paths are /tmp/autopilot/...
@@ -47,6 +53,7 @@ Parameters:
 
 Conditions:
   ServesMetrics: !Not [!Equals [!Ref MetricsSourceCidr, ""]]
+  TellsSlack: !Not [!Equals [!Ref SlackWebhookSecretArn, ""]]
 
 Resources:
   Logs:
@@ -76,13 +83,16 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
       Policies:
-        - PolicyName: read-the-two-secrets
+        - PolicyName: read-the-secrets
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref AppKeySecretArn, !Ref WebhookSecretArn]
+                Resource: !If
+                  - TellsSlack
+                  - [!Ref AppKeySecretArn, !Ref WebhookSecretArn, !Ref SlackWebhookSecretArn]
+                  - [!Ref AppKeySecretArn, !Ref WebhookSecretArn]
 
   TaskRole:
     Type: AWS::IAM::Role
@@ -455,9 +465,13 @@ Resources:
             - {Name: AUTOPILOT_CONFIG, Value: !Ref ServiceConfig}
             - {Name: AUTOPILOT_ECS_CLUSTER, Value: !Ref Cluster}
             - {Name: AUTOPILOT_ECS_SERVICE, Value: autopilot}  # the ServiceName below
-          Secrets:
-            - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
-            - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
+          Secrets: !If
+            - TellsSlack
+            - - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
+              - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
+              - {Name: AUTOPILOT_SLACK_WEBHOOK, ValueFrom: !Ref SlackWebhookSecretArn}
+            - - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
+              - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
           HealthCheck:
             Command:
               - CMD

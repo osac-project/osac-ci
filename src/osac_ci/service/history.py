@@ -150,7 +150,7 @@ class History:
 
     def _remember(self, record: Mapping[str, Any]) -> None:
         with self._lock:
-            if record.get("kind") in ("job", "merge", "request", "pr-event"):
+            if record.get("kind") in ("job", "merge", "request", "pr-event", "queue-failure"):
                 self._keys[str(record.get("key"))] = None
                 if record.get("kind") == "job":
                     self._index(record)
@@ -202,6 +202,12 @@ class History:
         """The last value recorded for a state of a pull request at a commit ("" when there is none)."""
         with self._lock:
             return self._last.get(f"state:{scope}:{pr}:{sha}:{field}", "")
+
+    def has(self, repo: str, key: str) -> bool:
+        """Whether a record with this key is there (written now or read back after a start)."""
+        self.load(repo)
+        with self._lock:
+            return key in self._keys
 
     def keeps(self, kind: str) -> bool:
         """Whether records of this kind (as the configuration names it) are written."""

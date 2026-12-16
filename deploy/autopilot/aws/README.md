@@ -34,6 +34,13 @@ aws cloudformation deploy --region $REGION --stack-name autopilot --template-fil
 The configuration file names the secrets as `/tmp/autopilot/app-key.pem` and `/tmp/autopilot/webhook-secret`; put the
 history under `/tmp/history` (it is lost when the task is replaced until it has a shared store).
 
+**Slack message for a failed merge queue entry** (optional): put the incoming webhook address in a Secrets Manager secret,
+pass its ARN as `SlackWebhookSecretArn=...` and add `notify: {slack_webhook_file: /tmp/autopilot/slack-webhook, repos:
+[...]}` to the configuration. The task then gets the address at start, as a file, like the other secrets. Without the
+parameter nothing is sent; the failures are still counted (`autopilot_queue_failures_total` by repository and kind of job:
+unit, integration, e2e, other), logged (`queue-failure`, with the pull request and each failed job and step) and recorded
+in the history. A merge conflict or a removal is not a failure and tells nothing.
+
 One task (`DesiredCount` 0 or 1): two would both act on every pull request. Two tasks need a leader lease, which is not
 built yet; until then a failed task is replaced in about a minute.
 

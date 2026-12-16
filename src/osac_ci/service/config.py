@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from osac_ci import yamlio
 
@@ -82,6 +82,15 @@ class CostConfig(_Strict):
     refresh_hours: float = Field(default=12, ge=1)  # Cost Explorer is a day behind, and each read costs $0.01
 
 
+class NotifyConfig(_Strict):
+    """Tell Slack when a merge queue entry fails (see notify.py). Absent from the configuration: no message is sent (the
+    failures are still counted and recorded). It works in a repository where the service only watches (``dry_run``): it
+    writes nothing to GitHub."""
+
+    slack_webhook_file: Path  # holds the incoming webhook address; it is a secret
+    repos: list[str] | None = None  # which repositories, from ``repos``; absent: all of them
+
+
 class Config(_Strict):
     listen: Listen = Listen()
     webhook_secret_file: Path
@@ -122,6 +131,7 @@ class Config(_Strict):
     stuck_seconds: int = Field(default=300, ge=30)
     history: HistoryConfig | None = None
     cost: CostConfig | None = None
+    notify: NotifyConfig | None = None
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
     # posts to the endpoint.
@@ -131,6 +141,17 @@ class Config(_Strict):
         """Whether nothing is written in ``repo``: its own setting, else the service's."""
         own = self.repos[repo].dry_run
         return self.dry_run if own is None else own
+
+    @model_validator(mode="after")
+    def _notified_repos(self) -> Config:
+        unknown = [r for r in (self.notify.repos or []) if r not in self.repos] if self.notify else []
+        if unknown:
+            raise ValueError(f"notify names repositories the service does not serve: {', '.join(unknown)}")
+        return self
+
+    def notifies(self, repo: str) -> bool:
+        """Whether a failed queue entry of ``repo`` goes to Slack."""
+        return self.notify is not None and (self.notify.repos is None or repo in self.notify.repos)
 
     @field_validator("repos")
     @classmethod
