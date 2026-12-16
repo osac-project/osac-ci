@@ -25,9 +25,15 @@ def job(ident: int, name: str, conclusion: str, run: int = CI_RUN, step: str = "
 
 
 def entry(
-    gate: str = "failed", ended: tuple[JobEnd, ...] = (), present: bool = True, sha: str = SHA, repo: str = "o/r"
+    gate: str = "failed",
+    ended: tuple[JobEnd, ...] = (),
+    present: bool = True,
+    sha: str = SHA,
+    repo: str = "o/r",
+    named: tuple[str, ...] = (),
 ) -> EntryPlan:
-    ci = CiState("failed", CI_RUN, 3, ("unit",), (), ended)
+    """``named`` is what the gate's own list of failed CI jobs holds, which is read apart from the ended jobs."""
+    ci = CiState("failed", CI_RUN, 3, named, (), ended)
     return EntryPlan(repo, sha, 7, present, ci, "running", "", gate, "CI failed: unit", (), (), (), ended)
 
 
@@ -56,11 +62,31 @@ def test_a_failed_entry_names_its_failed_jobs_by_kind() -> None:
     assert failure.jobs[2].url == f"https://github.com/o/r/actions/runs/{E2E_RUN}/job/5"
 
 
+def test_a_job_the_gate_names_but_the_ended_jobs_do_not_have_is_told_too() -> None:
+    """The real case (a pull request of 2026-12-16): six CI jobs failed and the message named none of them."""
+    both = ("fulfillment-service unit tests", "Integration test (CaaS) / it-caas")
+    failure = notify.failure_of(
+        entry(ended=(job(1, "fulfillment-service unit tests", "failure", step="Run"),), named=both), "o/r"
+    )
+    assert failure is not None
+    assert [(j.name, j.kind) for j in failure.jobs] == [
+        ("fulfillment-service unit tests", "unit"),
+        ("Integration test (CaaS) / it-caas", "integration"),
+    ], "the job the list has is not told twice"
+    assert failure.jobs[0].step == "Run" and failure.jobs[1].url == f"https://github.com/o/r/actions/runs/{CI_RUN}"
+    assert failure.kinds == ("unit", "integration")
+    bare = notify.failure_of(entry(ended=(), named=("lint",)), "o/r")
+    assert bare is not None and [(j.name, j.kind) for j in bare.jobs] == [("lint", "other")]
+
+
 def test_a_failed_job_of_another_name_is_other_and_a_failure_with_no_job_is_unknown() -> None:
     failure = notify.failure_of(entry(ended=(job(9, "Check generated code", "failure"),)), "o/r")
     assert failure is not None and failure.kinds == ("other",)
-    bare = notify.failure_of(entry(ended=()), "o/r")
-    assert bare is not None and bare.kinds == ("unknown",) and bare.why == "CI failed: unit"
+    nothing = EntryPlan(
+        "o/r", SHA, 7, True, CiState("failed", CI_RUN), "running", "", "failed", "E2E failed", (), (), (), ()
+    )
+    bare = notify.failure_of(nothing, "o/r")
+    assert bare is not None and bare.kinds == ("unknown",) and bare.why == "E2E failed"
 
 
 @pytest.mark.parametrize("gate", ["pending", "passed"])

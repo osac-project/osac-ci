@@ -79,7 +79,7 @@ def failure_of(plan: EntryPlan, repo: str) -> Failure | None:
     """The failure of a queue entry, or ``None`` when it did not fail: still going, passed, or not in the queue."""
     if not plan.present or plan.gate != "failed":
         return None
-    jobs = tuple(
+    jobs = [
         FailedJob(
             job.name,
             kind_of(job.name, job.run_id != plan.ci.run_id),
@@ -88,8 +88,13 @@ def failure_of(plan: EntryPlan, repo: str) -> Failure | None:
         )
         for job in plan.ended
         if job.conclusion in FAILED
-    )
-    return Failure(repo, plan.number, plan.sha, plan.gate_why, jobs)
+    ]
+    # The gate can know a CI job failed before the ended jobs list has it (the two are read apart): the names it
+    # holds are told too, each once, with the link of the run.
+    named = {job.name for job in jobs}
+    run = f"https://github.com/{repo}/actions/runs/{plan.ci.run_id}"
+    jobs += [FailedJob(name, kind_of(name, False), "", run) for name in plan.ci.failed if name not in named]
+    return Failure(repo, plan.number, plan.sha, plan.gate_why, tuple(jobs))
 
 
 def _escape(text: str) -> str:
