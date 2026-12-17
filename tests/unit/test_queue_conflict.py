@@ -494,3 +494,16 @@ def test_auto_merge_that_cannot_be_turned_off_leaves_the_comment_that_says_it_wa
         go(half, repo)
     assert "dequeue" in half.calls and half.comment, "it was taken out: the comment is true"
     assert not any(c.startswith("DELETE") for c in half.calls)
+
+
+def test_what_github_says_about_a_refused_removal_is_in_the_error(repo: Repo) -> None:
+    class Says(Gh):
+        def request(self, method: str, path: str, *, params: Any = None, body: Any = None) -> Response:
+            if path == "/graphql" and "dequeuePullRequest" in body["query"]:
+                return Response(200, {"errors": [{"message": "Resource not accessible by integration"}]}, {})
+            return super().request(method, path, params=params, body=body)
+
+    gh = conflicting(repo)
+    says = Says(gh.base, gh.ahead, gh.head)
+    with pytest.raises(GitHubError, match="Resource not accessible by integration"):
+        go(says, repo)

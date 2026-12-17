@@ -104,7 +104,8 @@ jobs:
         with:
           app-id: ${{ inputs.app-id }}
           private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
-          permission-pull-requests: write  # takes it out of the queue, turns auto-merge off, comments
+          permission-pull-requests: write  # turns auto-merge off, comments
+          permission-merge-queues: write  # takes the pull request out of the merge queue (the app has this permission)
           permission-contents: read  # fetches the commits of the queue, reads the CODEOWNERS
           permission-issues: write  # edits the control comment
           permission-checks: read  # the status block reads the checks
