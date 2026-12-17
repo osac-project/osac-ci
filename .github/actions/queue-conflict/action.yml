@@ -1,0 +1,59 @@
+name: Take a pull request out of the merge queue when it conflicts with an entry ahead
+description: >-
+  Look at a pull request that was just queued: apply the entries ahead of it to the base branch in queue order and merge
+  the pull request into the result (a real merge, `git merge-tree`). When it merges into the base branch alone but not with
+  the entries ahead, and `remove` is true, take it out of the queue, turn off its auto-merge, tell its author in a new
+  comment and let the status block of the control comment say why. Without `remove` it only says what it found. Called
+  from a workflow of osac-ci (e2e-pr-comment.yml), pinned to a commit, like the other actions.
+
+# The calling workflow holds the token and checks out nothing. The command makes an empty partial clone of the repository
+# in the runner's temporary directory and fetches the commits of the queue by id as data (no file is checked out, so
+# nothing of the pull request can run); they are only merged as objects. Every input reaches the shell through an
+# environment variable, never through the script text.
+inputs:
+  github-token:
+    description: >-
+      Token of the OSAC CI app (pull requests write, issues write, contents read, checks read, members read): it reads the
+      queue, takes the pull request out, comments, and fetches the commits
+    required: true
+  repo:
+    description: Repository, owner/name
+    required: true
+  number:
+    description: Pull request number
+    required: true
+  remove:
+    description: '"true" to act on a conflict; anything else only reports it'
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      shell: bash
+      run: pipx install uv==0.11.21
+    - name: Look at the queue
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ inputs.repo }}
+        NUMBER: ${{ inputs.number }}
+        REMOVE: ${{ inputs.remove }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        root="$ACTION_PATH/../../.."
+        case "$NUMBER" in
+          "" | *[!0-9]*) echo "::error::The pull request number must be digits only."; exit 1 ;;
+        esac
+        flag=()
+        if [ "$REMOVE" = "true" ]; then flag=(--remove); fi
+        # --project makes uv use the locked environment of osac-ci at the pinned commit, wherever the job runs.
+        uv run --locked --project "$root" osac-ci queue-conflict --repo "$REPO" --number "$NUMBER" \
+          --git-dir "${RUNNER_TEMP}/queue-clone" --fetch "${flag[@]}" | tee "${RUNNER_TEMP}/queue-conflict.json"
+        {
+          echo "### Merge queue conflict check"
+          echo '```json'
+          cat "${RUNNER_TEMP}/queue-conflict.json"
+          echo '```'
+        } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

@@ -20,6 +20,11 @@
 #   * list `E2E comment` in the `workflow_run` trigger of `e2e-pr.yml`: its decision then deletes the finished run, whose
 #     row would stay on the pull request page (like the review relay).
 # Only the pull request of a member of the organization gets a comment.
+#
+# With the input `queue-conflict` (`report` or `remove`) it also looks, when a pull request is queued (`enqueued`), for a
+# merge conflict with the entries ahead of it, which GitHub finds late, and says with whom (queue_conflict.py). It
+# makes an empty clone and fetches the commits of the queue as objects, never checking any out: no pull request code runs. The
+# job uses the app's token only, so a caller that gives its job no permissions needs no change.
 name: E2E comment
 
 on:  # zizmor: ignore[dangerous-triggers] -- shared workflow, called from a pull_request_target caller; no pull request code runs
@@ -29,6 +34,13 @@ on:  # zizmor: ignore[dangerous-triggers] -- shared workflow, called from a pull
         description: Id of the OSAC CI app
         type: string
         default: "4966101"
+      queue-conflict:
+        description: >-
+          What to do when a pull request that was just queued conflicts with an entry ahead of it: `off` (the default: nothing),
+          `report` (look, and say in the job summary what was found), or `remove` (take it out of the queue, turn off its
+          auto-merge, tell its author and say why in the status block)
+        type: string
+        default: "off"
     secrets:
       OSAC_CI_APP_PRIVATE_KEY:
         description: Private key of the OSAC CI app (an organization secret)
@@ -71,3 +83,31 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token }}
           repo: ${{ github.repository }}
           number: ${{ github.event.pull_request.number }}
+
+  queue-conflict:
+    name: Queue conflict check
+    if: github.event_name == 'pull_request_target' && github.event.action == 'enqueued' && inputs.queue-conflict != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}  # like the job above: everything is done with the app's token, so a caller that gives nothing still works
+    concurrency:
+      group: queue-conflict-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Token of the OSAC CI app, to read the queue, take the pull request out, comment and fetch
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
+          permission-pull-requests: write  # takes it out of the queue, turns auto-merge off, comments
+          permission-contents: read  # fetches the commits of the queue, reads the CODEOWNERS
+          permission-issues: write  # edits the control comment
+          permission-checks: read  # the status block reads the checks
+          permission-members: read
+      - uses: $/.github/actions/queue-conflict
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          repo: ${{ github.repository }}
+          number: ${{ github.event.pull_request.number }}
+          remove: ${{ inputs.queue-conflict == 'remove' }}
