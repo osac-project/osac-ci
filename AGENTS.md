@@ -30,6 +30,7 @@ Two systems share the repository:
 | The `E2E` check, suite lines, hand-run sums | `e2e_check.py`, `e2e_suites_check.py`, `suite_lines.py` |
 | Control comment and status panel | `manual_run.py` (render, parse, `read_request`, icons) |
 | Merge queue fail-fast | `queue_guard.py` + `.github/actions/e2e-queue-guard` |
+| Conflict with the entries ahead in the queue (take it out, say why) | `queue_conflict.py`, `queue_notice.py` + `.github/actions/queue-conflict`, the `queue-conflict` job of `e2e-pr-comment.yml` |
 | Bot approval of dependency updates | `bot_approve.py`, `bot-sweep.yml` |
 | Rules as data, and the page generated from them | `policy/flow.yml`, `flow.py`, `rules_page.py`, `docs/RULES.md` |
 | Per-repository suites | the repository's own `.github/e2e-policy.yml` (`policy.py` parses it), read from the default branch, never from the pull request |
