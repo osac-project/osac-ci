@@ -91,6 +91,27 @@ class NotifyConfig(_Strict):
     repos: list[str] | None = None  # which repositories, from ``repos``; absent: all of them
 
 
+class QuarantineConfig(_Strict):
+    """Watch the list of quarantined flaky tests (see quarantine.py). Absent from the configuration: not watched."""
+
+    repo: str = (
+        "osac-project/osac-test-infra"  # the repository that holds the list; one of ``repos`` (its token reads it)
+    )
+    path: str = "quarantine/quarantine.yml"
+    ref: str = "main"
+    refresh_seconds: int = Field(default=300, ge=60)  # one request each time
+    old_days: int = Field(
+        default=30, ge=1
+    )  # an entry older than this is counted as over its age (a quarantine is temporary)
+
+    @field_validator("path")
+    @classmethod
+    def _relative(cls, value: str) -> str:
+        if value.startswith("/") or ".." in Path(value).parts:
+            raise ValueError("path is a relative path of the repository")
+        return value
+
+
 class Config(_Strict):
     listen: Listen = Listen()
     webhook_secret_file: Path
@@ -132,6 +153,7 @@ class Config(_Strict):
     history: HistoryConfig | None = None
     cost: CostConfig | None = None
     notify: NotifyConfig | None = None
+    quarantine: QuarantineConfig | None = None
     dry_run: bool = True  # the first step writes nothing: reconcile only says what it would do
     # A smee.io channel to read the deliveries from, for a host GitHub cannot reach (see relay.py). Absent: GitHub
     # posts to the endpoint.
@@ -147,6 +169,12 @@ class Config(_Strict):
         unknown = [r for r in (self.notify.repos or []) if r not in self.repos] if self.notify else []
         if unknown:
             raise ValueError(f"notify names repositories the service does not serve: {', '.join(unknown)}")
+        return self
+
+    @model_validator(mode="after")
+    def _quarantine_repo(self) -> Config:
+        if self.quarantine and self.quarantine.repo not in self.repos:
+            raise ValueError(f"quarantine.repo {self.quarantine.repo} is not a repository the service serves")
         return self
 
     def notifies(self, repo: str) -> bool:

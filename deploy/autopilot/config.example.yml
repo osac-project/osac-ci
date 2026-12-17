@@ -11,3 +11,4 @@ dry_run: true  # P1: it logs what it would do and writes nothing
 history: {path: /data/history, keep_months: 18}  # the history log: one JSONL file per repository and month
 # cost: {tag_value: autopilot-trial, refresh_hours: 12}  # read the cost of the tagged resources from Cost Explorer (needs ce:GetCostAndUsage)
 # notify: {slack_webhook_file: /secrets/slack-webhook, repos: [osac-project/osac]}  # tell Slack when a queue entry fails (not for a conflict or a removal); also counted in /metrics and recorded in the history
+# quarantine: {repo: osac-project/osac-test-infra, old_days: 30}  # watch the list of quarantined flaky tests (read-only, one request every 5 minutes): is it valid, what is on it, how old each entry is; the repository must be one of repos

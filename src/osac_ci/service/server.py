@@ -22,6 +22,7 @@ from typing import Any
 from osac_ci.github.api import GitHubError, HttpClient, check_repo, get, paginate
 from osac_ci.service import capacity, relay
 from osac_ci.service import cost as costs
+from osac_ci.service import quarantine as quarantine_mod
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
 from osac_ci.service.config import Config, ConfigError, load_config, read_secret
 from osac_ci.service.etag import KEPT_BYTES, ConditionalClient, EtagCache, OneLook
@@ -144,6 +145,12 @@ class Service:
         self._capacity_failed: dict[str, str] = {}  # by what was read: the failure said, so that it is said once
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._slack = slack
+        self.quarantine: quarantine_mod.Quarantine | None = (
+            quarantine_mod.Quarantine(*(getattr(config.quarantine, k) for k in ("repo", "path", "ref", "old_days")))
+            if config.quarantine
+            else None
+        )
+        self._quarantine_said: str | None = None  # the state of the list that was last said (a problem, or ""): once
         self.queue_failures: Counter[tuple[str, str]] = Counter()  # failed queue entries by (repository, kind of job)
         self.failed_entries: Counter[str] = Counter()  # failed queue entries by repository, each counted once
         self.slack_posts: Counter[str] = Counter()  # the messages to Slack by result: sent | failed
@@ -265,6 +272,7 @@ class Service:
         lines += [f'autopilot_events_total{{kind="{kind}"}} {n}' for kind, n in sorted(self.events.items())]
         lines += self._merge_lines()
         lines += self._queue_failure_lines()
+        lines += self._quarantine_lines()
         lines += self._cost_lines()
         lines += self._memory_lines()
         lines += self._capacity_lines()
@@ -311,6 +319,32 @@ class Service:
             lines += ["# TYPE autopilot_cache_bytes gauge", f"autopilot_cache_bytes {size}"]
             lines += ["# TYPE autopilot_cache_limit_bytes gauge", f"autopilot_cache_limit_bytes {KEPT_BYTES}"]
         return lines
+
+    def refresh_quarantine(self) -> None:
+        """Read the list of quarantined tests once (see quarantine.py). Changes and problems are said once."""
+        if self.quarantine is None:
+            return
+        repo = self.quarantine.repo
+        problem, added, removed = self.quarantine.refresh(self._clients.client_for(repo), self._now())
+        if problem != self._quarantine_said:
+            if problem:
+                self._say("quarantine-error", repo=repo, error=problem)
+            else:
+                self._say("quarantine-ok", repo=repo, tests=len(self.quarantine.entries()))
+            self._quarantine_said = problem
+        if added or removed:
+            self._say(
+                "quarantine-changed",
+                repo=repo,
+                added=quarantine_mod.describe(added),
+                removed=quarantine_mod.describe(removed),
+            )
+
+    def _quarantine_lines(self) -> list[str]:
+        if self.quarantine is None:
+            return []
+        today = datetime.fromtimestamp(self._now(), UTC).date()
+        return self.quarantine.lines(today, self._now())
 
     def _capacity_failure(self, what: str, error: str) -> None:
         if error != self._capacity_failed.get(what):
@@ -1073,6 +1107,17 @@ def serve(config_path: Path, token: str = "") -> int:
         counting()
 
     threading.Thread(target=count_tasks, name="capacity", daemon=True).start()
+    if config.quarantine:
+        watching = forever("quarantine", config.quarantine.refresh_seconds, service.refresh_quarantine)
+
+        def watch_quarantine() -> None:
+            try:
+                service.refresh_quarantine()  # a start reads it once at once, then every few minutes
+            except Exception as exc:  # noqa: BLE001 - a watch that failed once must still come round again
+                log("quarantine-error", repo=config.quarantine.repo if config.quarantine else "", error=str(exc)[:300])
+            watching()
+
+        threading.Thread(target=watch_quarantine, name="quarantine", daemon=True).start()
     if config.cost:
         cost_seconds = config.cost.refresh_hours * 3600
         every_so_often = forever("cost", cost_seconds, service.refresh_cost)
