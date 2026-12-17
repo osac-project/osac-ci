@@ -86,7 +86,11 @@ jobs:
 
   queue-conflict:
     name: Queue conflict check
-    if: github.event_name == 'pull_request_target' && github.event.action == 'enqueued' && inputs.queue-conflict != 'off'
+    # From `pull_request_target` (the way osac calls it) or from a plain `pull_request` caller, which needs no Actions event
+    # policy but has no secret for a fork's pull request: the job then fails at the token, visibly, and changes nothing.
+    if: >-
+      (github.event_name == 'pull_request_target' || github.event_name == 'pull_request') &&
+      github.event.action == 'enqueued' && inputs.queue-conflict != 'off'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {}  # like the job above: everything is done with the app's token, so a caller that gives nothing still works
