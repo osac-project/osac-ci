@@ -230,7 +230,13 @@ def _mutate(client: GitHubClient, query: str, node_id: str, what: str) -> None:
     response = client.request("POST", "/graphql", body={"query": query, "variables": {"id": node_id}})
     data = response.data if isinstance(response.data, Mapping) else {}
     if response.status != 200 or data.get("errors"):
-        raise GitHubError(response.status, f"{what} failed")
+        errors = data.get("errors")
+        said = (
+            "; ".join(str(e.get("message", ""))[:160] for e in errors[:2] if isinstance(e, Mapping))
+            if isinstance(errors, list)
+            else ""
+        )
+        raise GitHubError(response.status, f"{what} failed" + (f": {said}" if said else ""))
 
 
 @dataclass(frozen=True)
