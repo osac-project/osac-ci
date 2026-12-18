@@ -1074,6 +1074,8 @@ def _with_conflict_notice(
     """The queue row, with the reason the app took the pull request out when it did (a conflict with an entry ahead,
     ``queue_conflict.py``): GitHub's own timeline only says it was removed. The notice is about one head commit, so a
     push puts the row back to what GitHub says. A comment that cannot be read leaves the row as it was."""
+    if queue.state != "removed":
+        return queue  # only a removal has a reason to explain: do not read the comments for anything else
     head = pr.get("head")
     sha = str(head.get("sha", "")) if isinstance(head, Mapping) else ""
     try:
@@ -1081,7 +1083,7 @@ def _with_conflict_notice(
     except GitHubError:
         return queue
     notice = read_notice(comments, sha, bot)
-    if notice is None or queue.state != "removed":
+    if notice is None:
         return queue
     # The notice explains the removal the app made after posting it. A later removal (a failed check, a person, the
     # app again with a newer notice) is what the row is about: the same commit can be queued again without a push.
