@@ -2,6 +2,11 @@
 listen: {host: 0.0.0.0, port: 8086}  # inside the container; the host publishes it on 127.0.0.1:18086 only
 webhook_secret_file: /secrets/webhook-secret
 app: {id: "6019425", key_file: /secrets/app-key.pem, login: "ci-autopilot[bot]"}
+# Ask for tokens limited to what the service uses, for the one repository each is for (else a token carries everything
+# the app holds on every repository it is installed on). Writes are only allowed where the service writes (the others
+# are refused when the configuration is read); an installation that does not hold a named permission refuses the token.
+# app: {id: "6019425", key_file: /secrets/app-key.pem, login: "ci-autopilot[bot]", token_for_one_repository: true,
+#   token_permissions: {actions: write, checks: write, issues: write, pull_requests: read, statuses: read, contents: read, members: read, merge_queues: read, metadata: read}}
 relay_url: https://smee.io/rw7jJpIslkxQ5DI  # the host has no public name: deliveries come through this channel
 repos:
   osac-project/osac-ci-rehearsal: {policy: .github/autopilot-poc.yml, ci_workflow: ci.yml}

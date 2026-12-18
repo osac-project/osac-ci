@@ -34,6 +34,14 @@ aws cloudformation deploy --region $REGION --stack-name autopilot --template-fil
 The configuration file names the secrets as `/tmp/autopilot/app-key.pem` and `/tmp/autopilot/webhook-secret`; put the
 history under `/tmp/history` (it is lost when the task is replaced until it has a shared store).
 
+**Tokens limited to what the service uses** (optional, recommended): by default a token of the service carries
+everything the app holds on every repository it is installed on, and only the allowlist of the writer limits what the
+service does with it. `app.token_permissions` (a map of permission to `read` or `write`; a write is only accepted for
+`actions`, `checks`, `issues`, `pull_requests` and `statuses`) and `app.token_for_one_repository: true` ask GitHub for a
+token with exactly those permissions for the one repository it is for, so granting the app more later (a `contents:
+write` someone adds for another use) does not reach this service. An installation that does not hold a named permission
+refuses the token (the log has the error), so the first deploy with it is watched; to go back, remove the two keys.
+
 **Slack message for a failed merge queue entry** (optional): put the incoming webhook address in a Secrets Manager secret,
 pass its ARN as `SlackWebhookSecretArn=...` and add `notify: {slack_webhook_file: /tmp/autopilot/slack-webhook, repos:
 [...]}` to the configuration. The task then gets the address at start, as a file, like the other secrets. Without the
