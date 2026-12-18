@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from osac_ci.e2e_start import (
     CHECK_APP,
@@ -49,6 +49,7 @@ from osac_ci.github.snapshot import COMMIT_SHA, fetch_codeowners, fetch_team_mem
 from osac_ci.model import CheckRun
 from osac_ci.planner import latest_checks
 from osac_ci.policy import Policy
+from osac_ci.queue_notice import read_notice, row_text
 from osac_ci.rules import codeowners
 from osac_ci.suite_lines import suite_line_runs_if_readable
 
@@ -207,6 +208,9 @@ class QueueView:
     detail: str = ""
     by_person: bool = False
     url: str = ""  # where to read what failed (the run of the entry), when it is known
+    # Who removed it and when, for the removal the row is about: not part of what a row says, so not compared.
+    at: str = field(default="", compare=False)
+    by: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -936,14 +940,17 @@ def queue_view(client: GitHubClient, repo: str, number: int) -> QueueView | None
     sha = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
     actor = last.get("actor")
     login = str(actor.get("login") or "") if isinstance(actor, Mapping) else ""
+    when = str(last.get("createdAt") or "")
     if reason == "failed_checks" and COMMIT_SHA.fullmatch(sha):
         what, link = _failed_on_entry(client, repo, sha)
-        return QueueView("removed", f"{words}: {what}" if what else words, False, link)
+        return QueueView("removed", f"{words}: {what}" if what else words, False, link, when, login)
     if reason == "merge_conflict":
-        return QueueView("removed", f"{words}: it no longer merges cleanly into its base branch, update it", False)
+        return QueueView(
+            "removed", f"{words}: it no longer merges cleanly into its base branch, update it", False, "", when, login
+        )
     if by_person and login and not login.endswith("[bot]"):
-        return QueueView("removed", f"taken out by {login}", True)
-    return QueueView("removed", words, by_person)
+        return QueueView("removed", f"taken out by {login}", True, "", when, login)
+    return QueueView("removed", words, by_person, "", when, login)
 
 
 def _failed_on_entry(client: GitHubClient, repo: str, sha: str) -> tuple[str, str]:
@@ -1032,6 +1039,7 @@ def status_of(
     pr: Mapping[str, object],
     runs: Sequence[Mapping[str, object]],
     org_client: GitHubClient | None = None,
+    bot: str = BOT_LOGIN,
 ) -> PrStatus:
     """The status of a pull request, reading its reviews and the role of each reviewer as the decision does. When the
     roles cannot be read (no right to), the approval row says so instead of guessing from the raw reviews."""
@@ -1039,6 +1047,8 @@ def status_of(
     user = pr.get("user")
     author = str(user.get("login", "")) if isinstance(user, Mapping) else ""
     queue = queue_view(client, repo, number) if _closed_of(pr) == "" else None
+    if queue is not None and queue.state != "queued":
+        queue = _with_conflict_notice(client, repo, number, pr, queue, bot)
     owners: tuple[OwnerGroup, ...] = ()
     checked = True
     org = repo.split("/")[0]
@@ -1056,6 +1066,31 @@ def status_of(
     except GitHubError:
         status = pr_status(pr, reviews_with_roles_unread(raw), runs, repo=repo, roles_known=False, is_member=is_member)
     return replace(status, queue=queue, code_owners=owners, owners_checked=checked)
+
+
+def _with_conflict_notice(
+    client: GitHubClient, repo: str, number: int, pr: Mapping[str, object], queue: QueueView, bot: str
+) -> QueueView:
+    """The queue row, with the reason the app took the pull request out when it did (a conflict with an entry ahead,
+    ``queue_conflict.py``): GitHub's own timeline only says it was removed. The notice is about one head commit, so a
+    push puts the row back to what GitHub says. A comment that cannot be read leaves the row as it was."""
+    if queue.state != "removed":
+        return queue  # only a removal has a reason to explain: do not read the comments for anything else
+    head = pr.get("head")
+    sha = str(head.get("sha", "")) if isinstance(head, Mapping) else ""
+    try:
+        comments = [c for c in paginate(client, f"/repos/{repo}/issues/{number}/comments") if isinstance(c, Mapping)]
+    except GitHubError:
+        return queue
+    notice = read_notice(comments, sha, bot)
+    if notice is None:
+        return queue
+    # The notice explains the removal the app made after posting it. A later removal (a failed check, a person, the
+    # app again with a newer notice) is what the row is about: the same commit can be queued again without a push.
+    by_the_app = bool(queue.by) and queue.by.removesuffix("[bot]") == bot.removesuffix("[bot]")
+    if not by_the_app or not queue.at or not notice.at or queue.at < notice.at:
+        return queue
+    return QueueView("removed", row_text(notice, _base_of(pr)), False, notice.url)
 
 
 # What a refused quiet edit answers (no `pull-requests: write` for the job): not an error, the app edits.
@@ -1106,7 +1141,7 @@ def refresh_status(
         for r in paginate(client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs")
         if isinstance(r, Mapping)
     ]
-    block = "\n".join(status_block(sha, status_of(client, repo, number, pr, runs, org_client)))
+    block = "\n".join(status_block(sha, status_of(client, repo, number, pr, runs, org_client, bot)))
     new = STATUS_BLOCK.sub(lambda _: block, body, count=1)
     if new == body:
         return "unchanged"
@@ -1157,7 +1192,7 @@ def refresh(
         sha,
         views_for(suites, every),
         kept,
-        status_of(client, repo, number, pr, runs, org_client),
+        status_of(client, repo, number, pr, runs, org_client, bot),
         history_for(suites, every),
     )
     if existing is None:

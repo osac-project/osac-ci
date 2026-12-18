@@ -35,6 +35,7 @@ from osac_ci import (
     fast_track,
     lockfacts,
     manual_run,
+    queue_conflict,
     queue_guard,
 )
 from osac_ci import compare as compare_mod
@@ -42,7 +43,7 @@ from osac_ci import e2e_compare as e2e_compare_mod
 from osac_ci.authorize import authorize, override, reply
 from osac_ci.compare import required_contexts
 from osac_ci.flow import FlowError, flow
-from osac_ci.github.api import GitHubClient, GitHubError, HttpClient, Response, rate_remaining
+from osac_ci.github.api import GitHubClient, GitHubError, HttpClient, Response, check_repo, rate_remaining
 from osac_ci.github.snapshot import fetch_snapshot, parse_queue_branch
 from osac_ci.model import CheckRun, LabelEvent, Mode, Review, Snapshot
 from osac_ci.planner import plan_or_error
@@ -614,6 +615,26 @@ def _parser() -> argparse.ArgumentParser:
     ctitle.add_argument("--base", required=True, help="the branch the pull request is against")
     ctitle.add_argument("--title", required=True, help="the title of the pull request")
 
+    qconflict = sub.add_parser(
+        "queue-conflict",
+        help="look at a queued pull request for a merge conflict with the entries ahead of it and, with --remove, take "
+        "it out of the queue and say why (reads a git clone with the queue's commits; prints JSON)",
+    )
+    qconflict.add_argument("--repo", required=True, help="owner/name")
+    qconflict.add_argument("--number", type=int, required=True, help="the pull request")
+    qconflict.add_argument(
+        "--git-dir",
+        type=Path,
+        default=Path(),
+        help="the clone that holds the queue's commits; with --fetch it is made (an empty partial clone) if missing",
+    )
+    qconflict.add_argument(
+        "--fetch", action="store_true", help="fetch the commits of the queue from GitHub (with the token of the job)"
+    )
+    qconflict.add_argument(
+        "--remove", action="store_true", help="act on a conflict (without it the result only says what was found)"
+    )
+
     fentry = sub.add_parser(
         "fast-track-entry", help="write the E2E check of a merge queue entry that is not tested (a fast track)"
     )
@@ -1020,6 +1041,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-title":
         verdict = check_title(args.base, args.title)
         print(json.dumps(dataclasses.asdict(verdict)))
+        return 0
+
+    if args.command == "queue-conflict":
+        try:
+            token = next((t for n in TOKEN_ENV if (t := os.environ.get(n))), "")
+            git = (
+                queue_conflict.Git.prepare(args.git_dir, f"https://github.com/{check_repo(args.repo)}.git", token)
+                if args.fetch
+                else queue_conflict.Git(args.git_dir)
+            )
+            outcome = queue_conflict.run(
+                build_client(),
+                args.repo,
+                args.number,
+                git,
+                remove=args.remove,
+                edit_client=build_edit_client(),
+                org_client=build_org_client(),
+                fetch=args.fetch,
+            )
+        except (GitHubError, queue_conflict.GitError, KeyError, ValueError) as exc:
+            print(f"error: queue-conflict failed: {exc}", file=sys.stderr)
+            return 3
+        print(json.dumps(outcome.as_dict()))
         return 0
 
     if args.command == "fast-track-entry":

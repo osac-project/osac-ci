@@ -163,6 +163,31 @@ then says "Merged into `main`" (or "Closed without merging") and drops the auto-
 auto-merge rows follow the pull request. It is `pull_request_target`, so a pull request with a merge conflict is heard too
 (it is taken out of the queue for one, and GitHub starts no `pull_request` workflow for it).
 
+### A conflict with the entries ahead in the merge queue (`queue-conflict`)
+
+GitHub takes a queued pull request out when it does not merge, but not always at once (osac #2887 waited about seven hours),
+and it says "merge conflict", not with whom. With the input `queue-conflict` the workflow looks when a pull request is queued
+(`enqueued`): it applies the entries ahead of it to the base branch in queue order, as the queue does, and merges the pull
+request into the result (`git merge-tree`; a partial clone of the default branch, the commits of the queue fetched by id, no
+pull request file is read or run). Only a conflict that comes from the entries ahead counts: a pull request that does not
+merge into the base branch alone is GitHub's to report, and an entry ahead that does not merge on its own is skipped.
+
+```yaml
+    with:
+      queue-conflict: remove    # off (default) | report | remove
+```
+
+* `off`: nothing, as before. `report`: it looks and says in the job summary what it found; nothing is changed.
+* `remove`: it also takes the pull request out of the queue, turns off its auto-merge (else GitHub puts it straight back),
+  posts a new comment that tells its author which pull request it conflicts with, in which files, and how to fix it, and the
+  `Merge queue` row of the status block says the same (it is read back from that comment, which names the head commit it is
+  about, so a push puts the row back to what GitHub says). The comment is posted first and taken back if the removal fails.
+  After the author pushes and the new commit is approved, auto-merge turns on again by itself.
+* No change to the caller's permissions: the job uses the app token only. The app needs merge queues write and contents write (GitHub refused to take the
+  pull request out of the queue with merge queues write and contents read, and did with both write: tried on the rehearsal), pull requests
+  write (auto-merge off, the comment), issues write, checks read and members read. All are held by the app already; the job
+  asks the token for exactly these, and runs no code of the pull request.
+
 A comment cannot be moved, and CodeRabbit posts about nine seconds after a pull request opens. The decision's own early
 job starts only when CI is requested (about seven seconds in) and then needs a few more, so this workflow, which starts
 with the pull request, posts the placeholder sooner. The decision keeps its job as a second chance (a reopened pull
@@ -449,6 +474,24 @@ Getting into the queue: the fast track makes the checks pass, and the repository
 an approval that counts) puts the pull request in the queue as soon as GitHub allows it. A queue entry that is already being
 tested is left alone; it is planned again when it is rebuilt. It does not approve the pull request: the review the repository
 requires is still needed to enter the queue.
+
+## The title of a pull request against a release branch (`check-title`)
+
+A pull request against `release-X.Y` must start its title with `[release-X.Y] ` and a Jira reference (`OSAC-1234:` or
+`NO-ISSUE:`); a pull request against any other branch must not start with a release marker (`osac-ci check-title`,
+`title_rule.py`). Prow's jira plugin does not read a title that starts with a marker, so a release pull request never gets
+the label `jira/valid-reference`: for those the title decides the reference. The caller runs the action in its Jira
+reference job, before it looks at the label, and skips the label check when `reference-in-title` is `true`:
+
+```yaml
+      - uses: osac-project/osac-ci/.github/actions/check-title@<sha>
+        id: title
+        with:
+          base: ${{ github.event.pull_request.base.ref }}
+          title: ${{ github.event.pull_request.title }}
+```
+
+The action needs no token and fails with the reason (what to write instead) when the title does not fit.
 
 ## Running service jobs from osac-ci for another repository
 
