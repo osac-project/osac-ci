@@ -45,6 +45,7 @@ class Repo:
         return self.git("rev-parse", ref)
 
     def write(self, name: str, text: str) -> None:
+        (self.path / name).parent.mkdir(parents=True, exist_ok=True)
         (self.path / name).write_text(text)
 
     def commit(self, message: str) -> None:
@@ -192,17 +193,19 @@ class Gh:
         self.reads = 0
         self.comment: str = ""
         self.refused: str = ""
+        self.ahead_after: list[tuple[int, str]] | None = None  # the entries ahead at the second read
+        self.base_after: str | None = None  # the tip of the base branch at the second read
+        self.base_reads = 0
 
     def queue(self) -> dict[str, Any]:
         self.reads += 1
         head = self.head if self.moved_to is None or self.reads == 1 else self.moved_to
-        nodes = [
-            {"position": i + 1, "pullRequest": {"number": n, "headRefOid": s}} for i, (n, s) in enumerate(self.ahead)
-        ]
+        ahead = self.ahead if self.ahead_after is None or self.reads == 1 else self.ahead_after
+        nodes = [{"position": i + 1, "pullRequest": {"number": n, "headRefOid": s}} for i, (n, s) in enumerate(ahead)]
         # the queue lists every entry, the pull request's own and one behind it too: only the ones before it count
         nodes += [{"position": len(nodes) + 1, "pullRequest": {"number": 7, "headRefOid": head}}]
         nodes += [{"position": len(nodes) + 1, "pullRequest": {"number": 99, "headRefOid": "9" * 40}}]
-        entry = {"position": len(self.ahead) + 1, "mergeQueue": {"entries": {"nodes": nodes}}} if self.queued else None
+        entry = {"position": len(ahead) + 1, "mergeQueue": {"entries": {"nodes": nodes}}} if self.queued else None
         pull = {"id": "PR_node", "state": "OPEN", "baseRefName": "main", "headRefOid": head,
                 "author": {"login": "dev"}, "autoMergeRequest": {"enabledAt": "t"},
                 "mergeQueueEntry": entry}  # fmt: skip
@@ -219,10 +222,15 @@ class Gh:
                 )
             return Response(200, self.queue(), {})
         if method == "GET" and path.endswith("/git/ref/heads/main"):
-            return Response(200, {"object": {"sha": self.base}}, {})
+            self.base_reads += 1
+            tip = self.base if self.base_after is None or self.base_reads == 1 else self.base_after
+            return Response(200, {"object": {"sha": tip}}, {})
         if method == "POST" and path.endswith("/issues/7/comments"):
             self.comment = body["body"]
             return Response(201, {"id": 1}, {})
+        if method == "PATCH" and path.endswith("/issues/comments/1"):
+            self.comment = body["body"]
+            return Response(200, {"id": 1}, {})
         if method == "DELETE" and path.endswith("/issues/comments/1"):
             self.comment = ""
             return Response(204, {}, {})
@@ -362,14 +370,20 @@ def pull(head: str = HEAD) -> dict[str, Any]:
 
 def noticed(head: str = HEAD) -> dict[str, Any]:
     body = comment_text(head, "dev", (5,), {}, ("f.txt",), "main", True)
-    return {"user": {"login": BOT}, "body": body, "html_url": "https://github.com/o/r/pull/7#issuecomment-1"}
+    return {
+        "user": {"login": BOT},
+        "body": body,
+        "html_url": "https://github.com/o/r/pull/7#issuecomment-1",
+        "created_at": "2026-12-18T01:18:09Z",
+    }
 
 
-GITHUBS_WORD = manual_run.QueueView("removed", "taken out by a person", True)
+APP_REMOVAL = {"at": "2026-12-18T01:18:10Z", "by": "osac-ci"}  # a second after the notice, by the app
+GITHUBS_WORD = manual_run.QueueView("removed", "taken out by a person", True, **APP_REMOVAL)
 
 
-def row_for(client: Any, head: str = HEAD) -> manual_run.QueueView:
-    return manual_run._with_conflict_notice(client, "o/r", 7, pull(head), GITHUBS_WORD, BOT)  # noqa: SLF001
+def row_for(client: Any, head: str = HEAD, queue: manual_run.QueueView = GITHUBS_WORD) -> manual_run.QueueView:
+    return manual_run._with_conflict_notice(client, "o/r", 7, pull(head), queue, BOT)  # noqa: SLF001
 
 
 def test_the_queue_row_says_why_the_app_took_the_pull_request_out_and_links_the_comment() -> None:
@@ -479,7 +493,7 @@ def test_a_commit_that_cannot_be_fetched_is_not_a_conflict_and_nothing_is_change
     assert not_asked.state == "not-fetched" and "commit(s)" in not_asked.detail
 
 
-def test_auto_merge_that_cannot_be_turned_off_leaves_the_comment_that_says_it_was_taken_out(repo: Repo) -> None:
+def test_auto_merge_that_cannot_be_turned_off_leaves_the_comment_but_not_the_claim_that_it_was(repo: Repo) -> None:
     gh = conflicting(repo)
 
     class Half(Gh):
@@ -494,6 +508,8 @@ def test_auto_merge_that_cannot_be_turned_off_leaves_the_comment_that_says_it_wa
         go(half, repo)
     assert "dequeue" in half.calls and half.comment, "it was taken out: the comment is true"
     assert not any(c.startswith("DELETE") for c in half.calls)
+    assert "Auto-merge was turned off" not in half.comment, "what did not happen is not said"
+    assert "could not be turned off" in half.comment and "#5" in half.comment, "and the rest is still there"
 
 
 def test_what_github_says_about_a_refused_removal_is_in_the_error(repo: Repo) -> None:
@@ -507,3 +523,100 @@ def test_what_github_says_about_a_refused_removal_is_in_the_error(repo: Repo) ->
     says = Says(gh.base, gh.ahead, gh.head)
     with pytest.raises(GitHubError, match="Resource not accessible by integration"):
         go(says, repo)
+
+
+# --- what the review of the first version found -----------------------------------------------------------------------
+
+
+def test_a_queue_that_changed_while_the_merge_was_calculated_is_not_acted_on(repo: Repo) -> None:
+    made = conflicting(repo)
+
+    def fresh() -> Gh:
+        return Gh(made.base, made.ahead, made.head)
+
+    gone = fresh()
+    gone.ahead_after = []  # the entry it conflicts with left the queue meanwhile
+    done = go(gone, repo)
+    assert done.state == "conflict" and "changed while" in done.detail
+    assert "dequeue" not in gone.calls and not gone.comment
+    other = fresh()
+    other.ahead_after = [(5, "d" * 40)]  # another commit ahead
+    assert go(other, repo).state == "conflict" and "dequeue" not in other.calls
+    moved = fresh()
+    moved.base_after = "e" * 40  # the base branch moved
+    assert go(moved, repo).state == "conflict" and "dequeue" not in moved.calls
+    still = fresh()
+    assert go(still, repo).state == "removed", "nothing changed: it is acted on"
+
+
+class Silent:
+    """A git whose merge says it conflicts (exit status 1) but names no file, as a directory rename can."""
+
+    def merge_tree(self, ours: str, theirs: str) -> qc.Merged:
+        return qc.Merged(f"t:{theirs}", (), failed=ours == "base+t1" and theirs == "mine")
+
+    def squash(self, parent: str, tree: str) -> str:
+        return f"{parent}+{tree.removeprefix('t:')}"
+
+    def changed(self, base: str, head: str) -> frozenset[str]:
+        return frozenset()
+
+
+def test_a_conflict_that_names_no_file_is_still_a_conflict() -> None:
+    found = qc.find_conflict(Silent(), "base", [(1, "t1")], "mine")  # type: ignore[arg-type]
+    assert found is not None and found.files == () and found.with_prs == (1,)
+    ahead_silent = qc.find_conflict(Silent(), "base", [(1, "mine")], "t9")  # type: ignore[arg-type]
+    assert ahead_silent is None or ahead_silent.with_prs == ()
+
+
+def test_git_says_conflict_by_its_exit_status_and_counts_every_file(repo: Repo) -> None:
+    first = repo.branch("p1", {"f.txt": F1})
+    clean = repo.branch("p2", {"f.txt": FE})
+    mine = repo.branch("p3", {"f.txt": F2})
+    git = qc.Git(repo.path)
+    assert not git.merge_tree(first, clean).conflict and git.merge_tree(first, mine).conflict
+    wide_a = repo.branch("w1", {f"many/{i}.txt": "a\n" for i in range(205)})
+    wide_b = repo.branch("w2", {f"many/{i}.txt": "b\n" for i in range(205)})
+    merged = git.merge_tree(wide_a, wide_b)
+    assert merged.conflict and len(merged.conflicted) == qc.FILES_MAX and merged.total == 205
+    found = qc.find_conflict(git, repo.base, [(1, wide_a)], wide_b)
+    assert found is not None and found.total == 205 and len(found.files) == qc.FILES_MAX
+    text = comment_text(HEAD, "dev", (1,), found.shared, found.files, "main", True, found.total)
+    assert "- and 195 more" in text, "the real count, not the 190 that were kept"
+
+
+def test_the_command_reports_the_real_number_of_conflicting_files(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from osac_ci import cli
+
+    first = repo.branch("p1", {f"many/{i}.txt": "a\n" for i in range(205)})
+    mine = repo.branch("p2", {f"many/{i}.txt": "b\n" for i in range(205)})
+    monkeypatch.setattr(cli, "build_client", lambda **_: Gh(repo.base, [(5, first)], mine))
+    monkeypatch.setattr(cli, "build_edit_client", lambda: None)
+    monkeypatch.setattr(cli, "build_org_client", lambda **_: None)
+    assert cli.main(["queue-conflict", "--repo", "o/r", "--number", "7", "--git-dir", str(repo.path)]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["files_total"] == 205 and len(found["files"]) == qc.FILES_MAX
+    assert "in 205 file(s)" in found["detail"]
+
+
+def test_a_removal_after_the_notice_by_someone_else_or_before_it_is_not_explained_by_it() -> None:
+    notice = Comments([noticed()])
+    later_by_a_person = manual_run.QueueView("removed", "taken out by dev", True, at="2026-12-18T02:00:00Z", by="dev")
+    assert row_for(notice, queue=later_by_a_person) == later_by_a_person, "the same commit, queued and removed again"
+    failed_checks = manual_run.QueueView(
+        "removed", "checks failed: unit", False, at="2026-12-18T02:00:00Z", by="github-merge-queue[bot]"
+    )
+    assert row_for(notice, queue=failed_checks) == failed_checks
+    before = manual_run.QueueView("removed", "x", True, at="2026-12-18T01:00:00Z", by="osac-ci")
+    assert row_for(notice, queue=before) == before, "a removal from before the notice is another removal"
+    unknown = manual_run.QueueView("removed", "x", True)
+    assert row_for(notice, queue=unknown) == unknown, "who and when unknown: not explained by it"
+    mine = row_for(notice)
+    assert mine.detail.startswith("it conflicts with #5"), "the app's own removal, after the notice: explained"
+    as_bot = manual_run.QueueView("removed", "x", True, at="2026-12-18T01:18:10Z", by="osac-ci[bot]")
+    assert row_for(notice, queue=as_bot).detail.startswith("it conflicts with #5"), "the login with or without [bot]"
+    assert row_for(notice, queue=manual_run.QueueView("queued", "position 1")).state == "queued", "back in the queue"

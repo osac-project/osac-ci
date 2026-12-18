@@ -53,7 +53,13 @@ class GitError(RuntimeError):
 @dataclass(frozen=True)
 class Merged:
     tree: str
-    conflicted: tuple[str, ...] = ()  # the files that conflict, empty when the merge is clean
+    conflicted: tuple[str, ...] = ()  # the files that conflict (the first ones: see ``total``)
+    failed: bool = False  # git said the merge conflicts (exit status 1), whether or not it names a file
+    total: int = 0  # how many files conflict, when ``conflicted`` was cut short
+
+    @property
+    def conflict(self) -> bool:
+        return self.failed or bool(self.conflicted)
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,7 @@ class Conflict:
     files: tuple[str, ...]  # what does not merge
     with_prs: tuple[int, ...]  # the entries ahead that changed those files (all of them when none can be named)
     shared: Mapping[int, tuple[str, ...]] = field(default_factory=dict)  # per entry ahead: its files among ``files``
+    total: int = 0  # how many files conflict (``files`` is cut at FILES_MAX)
 
 
 class Git:
@@ -94,7 +101,7 @@ class Git:
             git._run("config", "remote.origin.promisor", "true")  # noqa: SLF001
         return git
 
-    def _run(self, *args: str, ok: Sequence[int] = (0,)) -> bytes:
+    def _exec(self, *args: str, ok: Sequence[int] = (0,)) -> tuple[int, bytes]:
         env = {
             **os.environ,
             **self._auth,
@@ -110,7 +117,10 @@ class Git:
             raise GitError(f"git {args[0]}: {type(exc).__name__}") from exc
         if done.returncode not in ok:
             raise GitError(f"git {args[0]} failed ({done.returncode}): {done.stderr.decode(errors='replace')[:300]}")
-        return done.stdout
+        return done.returncode, done.stdout
+
+    def _run(self, *args: str, ok: Sequence[int] = (0,)) -> bytes:
+        return self._exec(*args, ok=ok)[1]
 
     def fetch(self, shas: Sequence[str]) -> None:
         """Fetch commits by their ids from ``origin`` (the commits of pull requests are reachable from the
@@ -130,10 +140,12 @@ class Git:
     def merge_tree(self, ours: str, theirs: str) -> Merged:
         """Merge two commits the way a merge does, without touching anything: the tree written and the conflicting
         files. Exit status 1 is a conflict; anything else that is not 0 is an error."""
-        out = self._run("merge-tree", "--write-tree", "-z", "--name-only", ours, theirs, ok=(0, 1))
+        code, out = self._exec("merge-tree", "--write-tree", "-z", "--name-only", ours, theirs, ok=(0, 1))
         head, _, _ = out.partition(b"\0\0")
         parts = [p.decode(errors="replace") for p in head.split(b"\0") if p]
-        return Merged(parts[0], tuple(parts[1 : FILES_MAX + 1]))
+        # The status is the word: git can answer 1 for a conflict that names no file (a directory rename), and an
+        # empty list of files must not be read as a clean merge.
+        return Merged(parts[0], tuple(parts[1 : FILES_MAX + 1]), code == 1, len(parts) - 1)
 
     def squash(self, parent: str, tree: str) -> str:
         """A commit with one parent and this tree: what the queue makes of an entry (its change on top of the ones
@@ -153,28 +165,29 @@ def find_conflict(git: Git, base: str, ahead: Sequence[tuple[int, str]], head: s
     applied: list[tuple[int, str]] = []
     for number, sha in ahead:
         merged = git.merge_tree(tip, sha)
-        if merged.conflicted:
+        if merged.conflict:
             continue  # it does not merge on its own: the queue has its own word for it, this one is not judged by it
         tip = git.squash(tip, merged.tree)
         applied.append((number, sha))
     result = git.merge_tree(tip, head)
-    if not result.conflicted or git.merge_tree(base, head).conflicted:
+    if not result.conflict or git.merge_tree(base, head).conflict:
         return None
     # Who is it with? Each entry alone on the base branch against the pull request names the ones that conflict by
     # themselves; a conflict that only the entries together cause is told by the files they changed.
     shared: dict[int, tuple[str, ...]] = {}
     for number, sha in applied:
         alone = git.merge_tree(base, sha)
-        if alone.conflicted:
+        if alone.conflict:
             continue
         pair = git.merge_tree(git.squash(base, alone.tree), head)
-        if pair.conflicted:
+        if pair.conflict:
             shared[number] = pair.conflicted
     if not shared:
         files = set(result.conflicted)
         shared = {n: tuple(sorted(files & git.changed(base, sha))) for n, sha in applied}
         shared = {n: found for n, found in shared.items() if found}
-    return Conflict(result.conflicted, tuple(shared) or tuple(n for n, _ in applied), shared)
+    total = max(result.total, len(result.conflicted))
+    return Conflict(result.conflicted, tuple(shared) or tuple(n for n, _ in applied), shared, total)
 
 
 # --- the queue and the pull request, from GitHub ---------------------------------------------------------------------
@@ -251,6 +264,7 @@ class Outcome:
         return {
             "state": self.state, "detail": self.detail, "done": list(self.done),
             "with": list(found.with_prs) if found else [], "files": list(found.files) if found else [],
+            "files_total": found.total if found else 0,
         }  # fmt: skip
 
 
@@ -290,32 +304,46 @@ def run(
     if conflict is None:
         return Outcome("clean", "it merges with the entries ahead of it")
     named = ", ".join(f"#{n}" for n in conflict.with_prs)
-    detail = f"it conflicts with {named} ahead of it in {len(conflict.files)} file(s)"
+    detail = f"it conflicts with {named} ahead of it in {max(conflict.total, len(conflict.files))} file(s)"
     if not remove:
         return Outcome("conflict", detail + " (not removed: removal is off)", conflict)
     # The head the answer was about must still be the head: a push takes the pull request out of the queue by itself.
     now = read_queue(client, repo, number)
-    if now is None or now.head != queued.head:
+    if (
+        now is None
+        or (now.head, now.ahead) != (queued.head, queued.ahead)
+        or _base_tip(client, repo, queued.base) != base
+    ):
         return Outcome("conflict", detail + " (it changed while it was looked at: left as it is)", conflict)
+
     # The comment goes first: the status block reads it, and the runs that the removal itself starts (``dequeued``,
     # ``auto_merge_disabled``) rewrite the block from what is there. If the removal fails, the comment goes again.
-    text = comment_text(
-        queued.head, queued.author, conflict.with_prs, conflict.shared, conflict.files, queued.base, True
-    )
-    posted = client.request("POST", f"/repos/{repo}/issues/{int(number)}/comments", body={"body": text})
+    def said(auto_merge_off: bool) -> str:
+        return comment_text(
+            queued.head, queued.author, conflict.with_prs, conflict.shared, conflict.files, queued.base,
+            auto_merge_off, max(conflict.total, len(conflict.files)),
+        )  # fmt: skip
+
+    posted = client.request("POST", f"/repos/{repo}/issues/{int(number)}/comments", body={"body": said(True)})
     if posted.status != 201:
         raise GitHubError(posted.status, "posting the comment that says why")
+    comment_id = posted.data.get("id") if isinstance(posted.data, Mapping) else None
     done = ["said why in a new comment"]
     try:
         _mutate(client, DEQUEUE, queued.node_id, "taking it out of the merge queue")
-        done.append("took it out of the merge queue")
-        _mutate(client, AUTO_MERGE_OFF, queued.node_id, "turning auto-merge off")
-        done.append("turned auto-merge off")
     except GitHubError:
-        comment_id = posted.data.get("id") if isinstance(posted.data, Mapping) else None
-        if comment_id is not None and "took it out of the merge queue" not in done:
+        if comment_id is not None:
             client.request("DELETE", f"/repos/{repo}/issues/comments/{comment_id}")  # it was not true after all
         raise
+    done.append("took it out of the merge queue")
+    try:
+        _mutate(client, AUTO_MERGE_OFF, queued.node_id, "turning auto-merge off")
+    except GitHubError:
+        # It is out of the queue, so the comment stays; it must not say what did not happen.
+        if comment_id is not None:
+            client.request("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", body={"body": said(False)})
+        raise
+    done.append("turned auto-merge off")
     refreshed = refresh_status(client, repo, number, bot=bot, edit_client=edit_client, org_client=org_client)
     done.append(f"status block {refreshed}")
     return Outcome("removed", detail, conflict, tuple(done))
