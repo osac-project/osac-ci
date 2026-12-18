@@ -1106,7 +1106,11 @@ def serve(config_path: Path, token: str = "") -> int:
         FixedToken(token)
         if token
         else AppTokens(
-            config.app.id, config.app.key_file, http=lambda secret: ConditionalClient(HttpClient(secret), cache)
+            config.app.id,
+            config.app.key_file,
+            http=lambda secret: ConditionalClient(HttpClient(secret), cache),
+            permissions=config.app.token_permissions,
+            one_repository=config.app.token_for_one_repository,
         )
     )
     try:

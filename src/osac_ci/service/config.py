@@ -25,11 +25,34 @@ class Listen(_Strict):
     port: int = Field(default=8086, ge=1, le=65535)
 
 
+# What a token of the service may be allowed to write. Anything else is read: the service never changes a file, a
+# workflow, a setting or a secret, so a configuration that asks for that is refused, not obeyed.
+WRITABLE = frozenset({"actions", "checks", "issues", "pull_requests", "statuses"})
+
+
 class App(_Strict):
     id: str = Field(pattern=r"^[0-9]+$")
     key_file: Path
     # The app's own login (`<slug>[bot]`): the events it caused are ignored, so it never wakes itself up.
     login: str = Field(min_length=1, max_length=100)
+    # Without these a token of the service carries everything the app holds on every repository it is installed on, and
+    # the allowlist of the writer is the only thing that limits it. With them a token is asked for what is named, for
+    # the one repository it is for. Absent: as before. An installation that does not hold a permission named here
+    # refuses the token, and the service says so instead of running with a different one.
+    token_permissions: dict[str, Literal["read", "write"]] | None = None
+    token_for_one_repository: bool = False
+
+    @field_validator("token_permissions")
+    @classmethod
+    def _only_what_it_may_write(
+        cls, value: dict[str, Literal["read", "write"]] | None
+    ) -> dict[str, Literal["read", "write"]] | None:
+        for name, level in (value or {}).items():
+            if not re.fullmatch(r"[a-z_]+", name):
+                raise ValueError(f"not a permission name: {name!r}")
+            if level == "write" and name not in WRITABLE:
+                raise ValueError(f"the service never needs to write {name}: ask for read")
+        return value
 
 
 class Repo(_Strict):

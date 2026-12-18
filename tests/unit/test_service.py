@@ -425,16 +425,21 @@ class AppApi:
     def __init__(self, installed: bool = True) -> None:
         self.installed, self.minted, self.expires = installed, 0, "2026-12-01T13:00:00Z"
         self.bearers: list[str] = []
+        self.asked: list[Any] = []  # the body of each request for a token
+        self.refuse = 0  # the status GitHub answers instead of a token, when set
 
     def client(self, bearer: str) -> Any:
         api = self
         api.bearers.append(bearer)
 
         class C:
-            def request(self, method: str, path: str, **_: Any) -> Response:
+            def request(self, method: str, path: str, **kw: Any) -> Response:
                 if method == "GET" and path == "/repos/o/r/installation":
                     return Response(200, {"id": 42}, {}) if api.installed else Response(404, {}, {})
                 if method == "POST" and path == "/app/installations/42/access_tokens":
+                    api.asked.append(kw.get("body"))
+                    if api.refuse:
+                        return Response(api.refuse, {"message": "refused"}, {})
                     api.minted += 1
                     return Response(201, {"token": f"t{api.minted}", "expires_at": api.expires}, {})
                 raise AssertionError(path)
@@ -1932,3 +1937,68 @@ def test_a_first_round_that_raises_does_not_end_the_thread_that_reads_it_again()
     assert (
         [s["kind"] for s in said] == ["error"] and said[0]["key"] == ["cost"] and "IncompleteRead" in said[0]["error"]
     )
+
+
+def test_a_token_is_asked_for_only_what_the_configuration_names_and_for_the_one_repository() -> None:
+    api = AppApi()
+    plain = auth.AppTokens("123", Path("/k.pem"), sign=lambda _p, _d: b"s", http=api.client)
+    plain.token_for("o/r")
+    assert api.asked == [None], "without a configuration the request is what it always was: the installation's own"
+    api = AppApi()
+    scoped = auth.AppTokens(
+        "123",
+        Path("/k.pem"),
+        sign=lambda _p, _d: b"s",
+        http=api.client,
+        permissions={"contents": "read", "checks": "write"},
+        one_repository=True,
+    )
+    scoped.token_for("o/r")
+    assert api.asked == [{"permissions": {"contents": "read", "checks": "write"}, "repositories": ["r"]}]
+    only_permissions = AppApi()
+    auth.AppTokens(
+        "123", Path("/k.pem"), sign=lambda _p, _d: b"s", http=only_permissions.client, permissions={"issues": "write"}
+    ).token_for("o/r")
+    assert only_permissions.asked == [{"permissions": {"issues": "write"}}], "the repository is not narrowed unasked"
+    only_repository = AppApi()
+    auth.AppTokens(
+        "123", Path("/k.pem"), sign=lambda _p, _d: b"s", http=only_repository.client, one_repository=True
+    ).token_for("o/r")
+    assert only_repository.asked == [{"repositories": ["r"]}]
+
+
+def test_an_installation_that_refuses_the_scoped_token_is_an_error_not_a_wider_token() -> None:
+    api = AppApi()
+    api.refuse = 422  # the app does not hold a permission that was named
+    tokens = auth.AppTokens(
+        "123", Path("/k.pem"), sign=lambda _p, _d: b"s", http=api.client, permissions={"merge_queues": "read"}
+    )
+    with pytest.raises(GitHubError, match="no installation token"):
+        tokens.token_for("o/r")
+    assert len(api.asked) == 1, "it does not try again with another request"
+
+
+def test_the_app_section_names_permissions_the_service_may_write_and_nothing_that_changes_code() -> None:
+    base = CONFIG.replace(
+        'app: {id: "123", key_file: /run/key.pem, login: "autopilot-poc[bot]"}',
+        'app: {id: "123", key_file: /run/key.pem, login: "autopilot-poc[bot]", %s}',
+    )
+    ok = parse_config(
+        base % "token_permissions: {contents: read, checks: write, issues: write}, token_for_one_repository: true"
+    )
+    assert ok.app.token_permissions == {"contents": "read", "checks": "write", "issues": "write"}
+    assert ok.app.token_for_one_repository
+    assert parse_config(CONFIG).app.token_permissions is None and not parse_config(CONFIG).app.token_for_one_repository
+    for bad in (
+        "{contents: write}",
+        "{administration: write}",
+        "{workflows: write}",
+        "{secrets: write}",
+        "{members: write}",
+    ):
+        with pytest.raises(ConfigError, match="never needs to write"):
+            parse_config(base % f"token_permissions: {bad}")
+    with pytest.raises(ConfigError):
+        parse_config(base % "token_permissions: {Contents: read}")
+    with pytest.raises(ConfigError):
+        parse_config(base % "token_permissions: {contents: admin}")

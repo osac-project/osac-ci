@@ -12,7 +12,7 @@ import json
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -77,10 +77,13 @@ class AppTokens:
         now: Callable[[], float] = time.time,
         sign: Callable[[Path, bytes], bytes] = openssl_sign,
         http: Callable[[str], GitHubClient] = HttpClient,
+        permissions: Mapping[str, str] | None = None,
+        one_repository: bool = False,
     ) -> None:
         if not app_id.isdigit():
             raise ValueError("the app id is a number")
         self._app_id, self._key, self._now, self._sign, self._http = app_id, key_path, now, sign, http
+        self._permissions, self._one_repository = dict(permissions) if permissions else None, one_repository
         self._tokens: dict[str, tuple[str, float]] = {}
         self._lock = threading.Lock()
 
@@ -94,7 +97,14 @@ class AppTokens:
             found = as_app.request("GET", f"/repos/{repo}/installation")
             if found.status != 200 or not isinstance(found.data, dict) or not isinstance(found.data.get("id"), int):
                 raise GitHubError(found.status, f"the app is not installed on {repo}")
-            made = as_app.request("POST", f"/app/installations/{found.data['id']}/access_tokens")
+            # What the token may do and where: the permissions named, and only this repository, when the
+            # configuration says so (else the installation's own: everything the app holds, everywhere it is installed).
+            asked: dict[str, object] = {}
+            if self._permissions:
+                asked["permissions"] = self._permissions
+            if self._one_repository:
+                asked["repositories"] = [repo.split("/", 1)[1]]
+            made = as_app.request("POST", f"/app/installations/{found.data['id']}/access_tokens", body=asked or None)
             data = made.data if isinstance(made.data, dict) else {}
             token, expires = data.get("token"), data.get("expires_at")
             if made.status != 201 or not isinstance(token, str) or not isinstance(expires, str):
