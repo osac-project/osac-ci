@@ -30,6 +30,14 @@ Parameters:
     Description: >-
       Secrets Manager secret holding the Slack incoming webhook address for the message about a failed merge queue entry
       (the service's `notify` section names the file it is written to). Empty: no message.
+  SlackBotSecretArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Secrets Manager secret holding a Slack bot token as JSON with the keys `token` (xoxb-...), `channel_id` and
+      `chai_user_id` (chai-bot's Slack member id): the message about a failed merge queue entry is then threaded and
+      chai-bot is asked to look at the failure (the service's `notify.bot` section names the files they are written to).
+      Empty: no bot; the webhook posts and nobody is asked.
   ServiceConfig:
     Type: String
     Description: The service's configuration (YAML), see config.example.yml; file paths are /tmp/autopilot/...
@@ -54,6 +62,8 @@ Parameters:
 Conditions:
   ServesMetrics: !Not [!Equals [!Ref MetricsSourceCidr, ""]]
   TellsSlack: !Not [!Equals [!Ref SlackWebhookSecretArn, ""]]
+  AsksChai: !Not [!Equals [!Ref SlackBotSecretArn, ""]]
+  TellsAndAsks: !And [!Condition TellsSlack, !Condition AsksChai]
 
 Resources:
   Logs:
@@ -90,9 +100,12 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !If
-                  - TellsSlack
-                  - [!Ref AppKeySecretArn, !Ref WebhookSecretArn, !Ref SlackWebhookSecretArn]
-                  - [!Ref AppKeySecretArn, !Ref WebhookSecretArn]
+                  - TellsAndAsks
+                  - [!Ref AppKeySecretArn, !Ref WebhookSecretArn, !Ref SlackWebhookSecretArn, !Ref SlackBotSecretArn]
+                  - !If
+                    - TellsSlack
+                    - [!Ref AppKeySecretArn, !Ref WebhookSecretArn, !Ref SlackWebhookSecretArn]
+                    - [!Ref AppKeySecretArn, !Ref WebhookSecretArn]
 
   TaskRole:
     Type: AWS::IAM::Role
@@ -466,12 +479,20 @@ Resources:
             - {Name: AUTOPILOT_ECS_CLUSTER, Value: !Ref Cluster}
             - {Name: AUTOPILOT_ECS_SERVICE, Value: autopilot}  # the ServiceName below
           Secrets: !If
-            - TellsSlack
+            - TellsAndAsks
             - - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
               - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
               - {Name: AUTOPILOT_SLACK_WEBHOOK, ValueFrom: !Ref SlackWebhookSecretArn}
-            - - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
-              - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
+              - {Name: AUTOPILOT_SLACK_BOT_TOKEN, ValueFrom: !Sub "${SlackBotSecretArn}:token::"}
+              - {Name: AUTOPILOT_SLACK_CHANNEL_ID, ValueFrom: !Sub "${SlackBotSecretArn}:channel_id::"}
+              - {Name: AUTOPILOT_CHAI_USER_ID, ValueFrom: !Sub "${SlackBotSecretArn}:chai_user_id::"}
+            - !If
+              - TellsSlack
+              - - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
+                - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
+                - {Name: AUTOPILOT_SLACK_WEBHOOK, ValueFrom: !Ref SlackWebhookSecretArn}
+              - - {Name: AUTOPILOT_APP_KEY, ValueFrom: !Ref AppKeySecretArn}
+                - {Name: AUTOPILOT_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecretArn}
           HealthCheck:
             Command:
               - CMD

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -31,6 +32,10 @@ from typing import Any
 from osac_ci.service.queue import EntryPlan
 
 WEBHOOK_PREFIX = "https://hooks.slack.com/"
+BOT_URL = "https://slack.com/api/chat.postMessage"
+BOT_TOKEN = re.compile(r"xoxb-[A-Za-z0-9-]{10,}")
+SLACK_ID = re.compile(r"[A-Z][A-Z0-9]{5,}")  # a channel or a member: C0123ABCD, U0123ABCD
+SLACK_ERROR = re.compile(r"[a-z_]{1,40}")  # what Slack says went wrong is a code like channel_not_found
 FAILED = frozenset(
     {"failure", "timed_out", "startup_failure"}
 )  # "cancelled" is what the service itself does to the rest
@@ -148,6 +153,95 @@ class Slack:
             return f"Slack answered HTTP {exc.code}"
         except (OSError, ValueError, http.client.HTTPException) as exc:  # a refused or dropped connection, a timeout
             return f"{type(exc).__name__}: could not reach Slack"
+
+
+class SlackBot:
+    """A Slack app's bot token: posts a message and replies in its thread (``chat.postMessage``), which a webhook cannot
+    because it answers with no message id. The reply is where chai-bot is asked to look at the failure. The token is the
+    secret and is never logged; nothing but Slack's own address is called."""
+
+    def __init__(
+        self,
+        token: str,
+        channel: str,
+        chai_user: str,
+        opener: Callable[..., Any] = urllib.request.urlopen,
+        timeout: float = SEND_TIMEOUT,
+    ) -> None:
+        if not BOT_TOKEN.fullmatch(token):
+            raise ValueError("a Slack bot token starts with xoxb-")
+        if not SLACK_ID.fullmatch(channel):
+            raise ValueError("the channel is a Slack channel id, like C0123ABCD")
+        if not SLACK_ID.fullmatch(chai_user):
+            raise ValueError("chai-bot is a Slack member id, like U0123ABCD")
+        self._token, self._channel, self.mention = token, channel, f"<@{chai_user}>"
+        self._opener, self._timeout = opener, timeout
+
+    def _post(self, body: dict[str, Any]) -> tuple[str, str]:
+        """(the id of the message, ``""``) when Slack took it, else (``""``, what went wrong: never the token)."""
+        request = urllib.request.Request(  # noqa: S310 - the address is the constant above
+            BOT_URL,
+            data=json.dumps({**body, "channel": self._channel}).encode(),
+            headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {self._token}"},
+            method="POST",
+        )
+        try:
+            with self._opener(request, timeout=self._timeout) as answer:
+                if not 200 <= answer.status < 300:
+                    return "", f"Slack answered HTTP {answer.status}"
+                data = json.loads(answer.read())
+        except urllib.error.HTTPError as exc:
+            return "", f"Slack answered HTTP {exc.code}"
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            return "", f"{type(exc).__name__}: could not reach Slack"
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            code = data.get("error") if isinstance(data, dict) else None
+            return (
+                "",
+                f"Slack refused: {code if isinstance(code, str) and SLACK_ERROR.fullmatch(code) else 'unknown error'}",
+            )
+        ts = data.get("ts")
+        return (ts, "") if isinstance(ts, str) and ts else ("", "Slack gave no message id")
+
+    def post(self, body: dict[str, Any]) -> tuple[str, str]:
+        return self._post(body)
+
+    def reply(self, ts: str, text: str) -> str:
+        """Reply in the thread of the message ``ts``. Returns ``""`` when Slack took it, else what went wrong."""
+        return self._post({"text": text, "thread_ts": ts})[1]
+
+
+ASK = (
+    "A merge queue entry is built on top of the entries ahead of it, so a failure on it can come from a pull request "
+    "ahead of it, or from main, and not from the pull request itself. Please:\n"
+    "1. Check the failure reason: is it known? Look for a ticket or issue for it, and for the same failure on other "
+    "entries, on main and in the scheduled runs.\n"
+    "2. If it comes only from other pull requests or from main, and it is not a flaky test, add the :ignore: reaction "
+    "to the alert above (the first message of this thread) and say why here.\n"
+    "3. If it is a real failure of a test (a flake or a regression): find the ticket for it, or create one if there "
+    "is none; diagnose the cause; and if the test is flaky, suggest an entry for quarantine/quarantine.yml of "
+    "osac-test-infra (suite, test, ticket, owner = a wg- team, reason) in this thread. Do not open the quarantine "
+    "change yourself."
+)
+
+
+def chai_request(mention: str, failure: Failure) -> str:
+    """The request to chai-bot for one failed entry: what failed, and what to decide about it. Same text every time, so
+    that a change of wording is made here and nowhere else."""
+    jobs = ", ".join(f"<{j.url}|{_escape(j.name)}>" for j in failure.jobs[:JOBS_SHOWN]) or _escape(failure.why)
+    more = f" and {len(failure.jobs) - JOBS_SHOWN} more" if len(failure.jobs) > JOBS_SHOWN else ""
+    pull = f"https://github.com/{failure.repo}/pull/{failure.pr}"
+    what = f"<{pull}|#{failure.pr}> in {failure.repo}, failed: {jobs}{more}"
+    return f"{mention} please look at this merge queue failure: {what}.\n{ASK}"
+
+
+def chai_group_request(mention: str, repo: str, said: Said) -> str:
+    """The request to chai-bot for a job that failed on several entries at once (see ``Cascade``)."""
+    pulls = ", ".join(f"<https://github.com/{repo}/pull/{n}|#{n}>" for n in said.prs[:JOBS_SHOWN])
+    more = f" and {len(said.prs) - JOBS_SHOWN} more" if len(said.prs) > JOBS_SHOWN else ""
+    jobs = ", ".join(f"*{_escape(j)}*" for j in said.jobs)
+    what = f"{jobs} failed on {len(said.prs)} merge queue entries of {repo}: {pulls}{more}"
+    return f"{mention} please look at this failure: {what}.\n{ASK}"
 
 
 def watched_names(failure: Failure, kinds: Sequence[str]) -> list[str]:

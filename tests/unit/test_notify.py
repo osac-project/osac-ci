@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import urllib.error
 from collections.abc import Mapping
 from pathlib import Path
@@ -502,3 +503,282 @@ def test_a_seventy_minute_run_of_the_same_failure_is_three_messages_not_fourteen
     said = [cascade.judge("o/r", n, ["pre-commit / pre-commit"], (n - 1) * 5 * MIN).what for n in range(1, 15)]
     assert said == ["send", "send", "group"] + ["quiet"] * 11, "one group message, however long it goes on"
     assert cascade.judge("o/r", 99, ["pre-commit / pre-commit"], 14 * 5 * MIN + 31 * MIN).what == "send"
+
+
+# --- chai-bot: the bot token, the thread and the request -----------------------------------------------------------
+
+TOKEN, CHANNEL, CHAI = "xoxb-1234567890-abcdefghij", "C0123ABCD", "U0CHAIBOT1"
+
+
+class Reply:
+    """What the opener of the bot returns: a status and a body."""
+
+    def __init__(self, body: Any, status: int = 200) -> None:
+        self.status, self._body = status, body
+
+    def __enter__(self) -> Reply:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._body if isinstance(self._body, bytes) else json.dumps(self._body).encode()
+
+
+def bot_with(*answers: Any) -> tuple[notify.SlackBot, list[Any]]:
+    """A bot whose opener answers in turn; the requests it made are in the list. An exception is raised."""
+    made: list[Any] = []
+    queue = list(answers)
+
+    def opener(request: Any, timeout: float) -> Reply:
+        made.append(request)
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return notify.SlackBot(TOKEN, CHANNEL, CHAI, opener), made
+
+
+@pytest.mark.parametrize(
+    ("token", "channel", "chai", "why"),
+    [
+        ("xoxp-1234567890-abc", CHANNEL, CHAI, "xoxb-"),
+        ("https://hooks.slack.com/x", CHANNEL, CHAI, "xoxb-"),
+        (TOKEN, "general", CHAI, "channel id"),
+        (TOKEN, "#general", CHAI, "channel id"),
+        (TOKEN, CHANNEL, "chai-bot", "member id"),
+        (TOKEN, CHANNEL, "<@U0CHAIBOT1>", "member id"),
+        (TOKEN, CHANNEL, "", "member id"),
+        (TOKEN + "\n", CHANNEL, CHAI, "xoxb-"),  # a newline from a secret file would break the header
+        (TOKEN, CHANNEL + "\n", CHAI, "channel id"),
+        (TOKEN, CHANNEL, CHAI + "\n", "member id"),
+    ],
+)
+def test_a_bot_needs_a_bot_token_a_channel_id_and_a_member_id(token: str, channel: str, chai: str, why: str) -> None:
+    with pytest.raises(ValueError, match=why) as caught:
+        notify.SlackBot(token, channel, chai)
+    assert token not in str(caught.value) or token == ""
+
+
+def test_a_message_is_posted_to_the_channel_with_the_token_and_its_id_is_returned() -> None:
+    bot, made = bot_with(Reply({"ok": True, "ts": "1766.0001"}))
+    assert bot.post({"text": "hello"}) == ("1766.0001", "")
+    (request,) = made
+    assert request.full_url == notify.BOT_URL == "https://slack.com/api/chat.postMessage"
+    assert request.get_header("Authorization") == f"Bearer {TOKEN}"
+    assert json.loads(request.data) == {"text": "hello", "channel": CHANNEL}
+    assert bot.mention == f"<@{CHAI}>", "a real mention, not the text @chai-bot"
+
+
+def test_a_reply_goes_into_the_thread_of_the_message() -> None:
+    bot, made = bot_with(Reply({"ok": True, "ts": "1766.0002"}))
+    assert bot.reply("1766.0001", "please look") == ""
+    assert json.loads(made[0].data) == {"text": "please look", "thread_ts": "1766.0001", "channel": CHANNEL}
+
+
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        (Reply({"ok": False, "error": "channel_not_found"}), "Slack refused: channel_not_found"),
+        (Reply({"ok": False, "error": "x" * 200 + " " + TOKEN}), "Slack refused: unknown error"),
+        (Reply({"ok": False}), "Slack refused: unknown error"),
+        (Reply({"ok": True}), "Slack gave no message id"),
+        (Reply({"ok": "yes", "ts": "1.2"}), "Slack refused"),
+        (Reply(b"not json"), "could not reach Slack"),
+        (Reply([1, 2]), "Slack refused"),
+        (Reply({}, status=502), "Slack answered HTTP 502"),
+        (urllib.error.HTTPError("https://slack.com", 429, "slow", {}, None), "Slack answered HTTP 429"),  # type: ignore[arg-type]
+        (ConnectionResetError(f"reset with {TOKEN}"), "ConnectionResetError: could not reach Slack"),
+    ],
+)
+def test_a_post_that_fails_says_what_went_wrong_and_never_the_token(answer: Any, says: str) -> None:
+    bot, _ = bot_with(answer)
+    ts, problem = bot.post({"text": "hi"})
+    assert ts == "" and says in problem and TOKEN not in problem and CHANNEL not in problem
+
+
+def test_the_request_for_chai_bot_names_the_failure_and_what_to_decide() -> None:
+    failure = notify.failure_of(entry(ended=FAILED), "o/r")
+    assert failure is not None
+    text = notify.chai_request(f"<@{CHAI}>", failure)
+    assert text.startswith(
+        f"<@{CHAI}> please look at this merge queue failure: <https://github.com/o/r/pull/7|#7> in o/r"
+    )
+    for job in failure.jobs:
+        assert f"<{job.url}|{job.name}>" in text
+    # the three decisions: known or not, only other pull requests (the :ignore: reaction), a real failure (a ticket, the
+    # cause and a quarantine suggestion that chai-bot does not open itself)
+    for word in (
+        ":ignore:",
+        "the alert above",
+        "ahead of it",
+        "ticket",
+        "diagnose",
+        "quarantine/quarantine.yml",
+        "Do not open",
+    ):
+        assert word in text, word
+
+
+def test_what_a_repository_wrote_is_escaped_in_the_request_and_a_long_list_is_cut() -> None:
+    jobs = tuple(job(i, f"unit tests <{i}> & more", "failure") for i in range(1, 12))
+    failure = notify.failure_of(entry(ended=jobs), "o/r")
+    assert failure is not None
+    text = notify.chai_request(f"<@{CHAI}>", failure)
+    assert "unit tests &lt;1&gt; &amp; more" in text and "<1>" not in text
+    assert f"and {11 - notify.JOBS_SHOWN} more" in text
+    none = notify.failure_of(entry(ended=(), named=()), "o/r")
+    assert none is not None and "CI failed: unit" in notify.chai_request(f"<@{CHAI}>", none), (
+        "no job: what the gate said"
+    )
+
+
+def test_the_request_for_a_group_names_the_jobs_and_the_pull_requests() -> None:
+    said = notify.Said("group", ("osac-operator unit tests",), (3182, 3184, 2957), 600.0)
+    text = notify.chai_group_request(f"<@{CHAI}>", "o/r", said)
+    assert text.startswith(f"<@{CHAI}> please look at this failure: *osac-operator unit tests* failed on 3 merge queue")
+    assert all(f"<https://github.com/o/r/pull/{n}|#{n}>" in text for n in (3182, 3184, 2957))
+    assert ":ignore:" in text and "quarantine/quarantine.yml" in text
+
+
+# --- chai-bot in the service ---------------------------------------------------------------------------------------
+
+
+class Botish:
+    """A bot that records what it was asked, with the answers to give."""
+
+    mention = f"<@{CHAI}>"
+
+    def __init__(self, post: tuple[str, str] = ("1766.0001", ""), reply: str = "") -> None:
+        self.posted: list[dict[str, Any]] = []
+        self.replies: list[tuple[str, str]] = []
+        self._post, self._reply = post, reply
+
+    def post(self, body: dict[str, Any]) -> tuple[str, str]:
+        self.posted.append(body)
+        return self._post
+
+    def reply(self, ts: str, text: str) -> str:
+        self.replies.append((ts, text))
+        return self._reply
+
+
+def with_bot(
+    tmp_path: Path, plans: dict[str, EntryPlan], slack: Slackish, bot: Botish, said: list[dict[str, Any]]
+) -> Any:
+    clock = [1000.0]
+    service = server.Service(
+        parse_config(CONFIG.replace("%s", str(tmp_path))),
+        b"s",
+        Clients(),  # type: ignore[arg-type]
+        policies=Policies(),  # type: ignore[arg-type]
+        reconcile_entry_fn=lambda _c, _r, sha, *_a, **_k: plans[sha],
+        apply_entry_fn=lambda *_a, **_k: (),
+        say=lambda kind, **fields: said.append({"kind": kind, **fields}),
+        slack=slack,  # type: ignore[arg-type]
+        bot=bot,  # type: ignore[arg-type]
+        clock=lambda: clock[0],
+    )
+    return service
+
+
+def test_a_failure_is_posted_by_the_bot_and_chai_bot_is_asked_in_its_thread(tmp_path: Path) -> None:
+    sha, tests = failing(2, "fulfillment-service unit tests")
+    slack, bot, said = Slackish(), Botish(), []
+    service = with_bot(tmp_path, {sha: tests}, slack, bot, said)
+    service.handle(("entry", "o/r", sha))
+    assert len(bot.posted) == 1 and "#2" in bot.posted[0]["text"] and slack.sent == [], "one message, by the bot"
+    ((ts, text),) = bot.replies
+    assert ts == "1766.0001" and text.startswith(f"<@{CHAI}> please look at this merge queue failure")
+    assert dict(service.slack_posts) == {"sent": 1} and dict(service.chai_pings) == {"sent": 1}
+    assert any(s["kind"] == "chai-ping" and s["pr"] == 2 and s["group"] is False for s in said)
+    metrics = service.metrics()
+    assert (
+        'autopilot_chai_pings_total{result="sent"} 1' in metrics
+        and 'autopilot_chai_pings_total{result="failed"} 0' in metrics
+    )
+
+
+def test_without_a_bot_the_webhook_posts_and_nobody_is_asked(tmp_path: Path) -> None:
+    sha, tests = failing(2, "fulfillment-service unit tests")
+    slack, said = Slackish(), []
+    service, _ = many(tmp_path, {sha: tests}, slack, said)
+    service.handle(("entry", "o/r", sha))
+    assert len(slack.sent) == 1 and dict(service.chai_pings) == {}
+    assert 'autopilot_chai_pings_total{result="sent"} 0' in service.metrics()
+
+
+def test_a_failure_that_is_not_told_asks_chai_bot_nothing(tmp_path: Path) -> None:
+    sha_a, lint = failing(1, "pre-commit / pre-commit")
+    sha_b, other = failing(3, "fulfillment-service unit tests")
+    slack, bot, said = Slackish(), Botish(), []
+    service = with_bot(tmp_path, {sha_a: lint, sha_b: other}, slack, bot, said)
+    service.handle(("entry", "o/r", sha_a))
+    assert bot.posted == [] and bot.replies == [] and dict(service.slack_posts) == {"filtered": 1}
+    service.handle(("entry", "o/r", sha_b))
+    service.handle(("entry", "o/r", sha_b))  # looked at again: told once
+    assert len(bot.posted) == 1 and len(bot.replies) == 1
+
+
+def test_a_group_of_failures_is_one_message_and_one_request(tmp_path: Path) -> None:
+    plans = dict(failing(n, "osac-operator unit tests") for n in (1, 2, 3, 4, 5))
+    slack, bot, said = Slackish(), Botish(), []
+    service = with_bot(tmp_path, plans, slack, bot, said)
+    for sha in plans:
+        service.handle(("entry", "o/r", sha))
+    texts = [text for _ts, text in bot.replies]
+    assert len(bot.posted) == len(texts) == 3, "two single messages, the group message, then quiet"
+    assert "failed on 3 merge queue entries" in texts[2] and "*osac-operator unit tests*" in texts[2]
+    assert any(s["kind"] == "chai-ping" and s["group"] is True for s in said)
+
+
+def test_a_bot_that_cannot_post_leaves_it_to_the_webhook_and_asks_nobody(tmp_path: Path) -> None:
+    sha, tests = failing(2, "fulfillment-service unit tests")
+    slack, bot, said = Slackish(), Botish(post=("", "Slack refused: not_in_channel")), []
+    service = with_bot(tmp_path, {sha: tests}, slack, bot, said)
+    service.handle(("entry", "o/r", sha))
+    assert len(slack.sent) == 1 and bot.replies == [] and dict(service.chai_pings) == {}
+    assert dict(service.slack_posts) == {"sent": 1}
+    error = next(s for s in said if s["kind"] == "slack-error")
+    assert error["via"] == "bot" and error["error"] == "Slack refused: not_in_channel"
+
+
+def test_a_request_that_fails_is_counted_and_said_and_stops_nothing(tmp_path: Path) -> None:
+    sha, tests = failing(2, "fulfillment-service unit tests")
+    slack, bot, said = Slackish(), Botish(reply="Slack answered HTTP 500"), []
+    service = with_bot(tmp_path, {sha: tests}, slack, bot, said)
+    service.handle(("entry", "o/r", sha))
+    assert dict(service.slack_posts) == {"sent": 1} and dict(service.chai_pings) == {"failed": 1}
+    assert next(s for s in said if s["kind"] == "chai-ping-error")["error"] == "Slack answered HTTP 500"
+    assert any(s["kind"] == "entry-plan" for s in said), "the look went on to the end"
+
+
+def test_the_bot_section_needs_all_three_files_and_reads_them_when_the_service_starts(tmp_path: Path) -> None:
+    section = "bot: {token_file: %s, channel_id_file: %s, chai_user_id_file: %s}"
+    files = {name: tmp_path / name for name in ("token", "channel", "chai")}
+    contents = {"token": TOKEN + "\n", "channel": CHANNEL, "chai": CHAI + "\n"}
+    for name, path in files.items():
+        path.write_text(contents[name])
+    config = parse_config(
+        CONFIG.replace("%s", str(tmp_path)).replace(
+            "repos: [o/r]}", "repos: [o/r], " + section % tuple(files.values()) + "}"
+        )
+    )
+    bot = server.bot_from(config)
+    assert bot is not None and bot.mention == f"<@{CHAI}>", "a newline at the end of a secret is not part of it"
+    assert server.bot_from(parse_config(CONFIG.replace("%s", str(tmp_path)))) is None, "no section, no bot"
+    with pytest.raises(ConfigError):
+        parse_config(
+            CONFIG.replace("%s", str(tmp_path)).replace("repos: [o/r]}", "repos: [o/r], bot: {token_file: /x}}")
+        )
+    for name, bad, says in (
+        ("token", "xoxp-nope", "xoxb-"),
+        ("channel", "general", "channel id"),
+        ("chai", "chai-bot", "member id"),
+    ):
+        files[name].write_text(bad)
+        with pytest.raises(ConfigError, match=f"notify.bot: .*{says}"):
+            server.bot_from(config)
+        files[name].write_text(contents[name])

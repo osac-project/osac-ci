@@ -110,6 +110,16 @@ class CostConfig(_Strict):
     refresh_hours: float = Field(default=12, ge=1)  # Cost Explorer is a day behind, and each read costs $0.01
 
 
+class BotConfig(_Strict):
+    """A Slack app's bot token, so that the message can be threaded and chai-bot asked to look at the failure (see
+    notify.py). Three files, because each is read from a secret: the token (xoxb-...), the id of the channel the
+    message is posted to (not its name) and the Slack member id of chai-bot, for a real mention."""
+
+    token_file: Path
+    channel_id_file: Path
+    chai_user_id_file: Path
+
+
 class NotifyConfig(_Strict):
     """Tell Slack when a merge queue entry fails (see notify.py). Absent from the configuration: no message is sent (the
     failures are still counted and recorded). It works in a repository where the service only watches (``dry_run``): it
@@ -129,6 +139,9 @@ class NotifyConfig(_Strict):
     # failures of that job that follow are not sent until it has stopped for that long.
     group_after: int = Field(default=3, ge=2)
     group_minutes: int = Field(default=30, ge=1)
+    # Absent: the message is posted through the webhook and nobody is asked. Present: it is posted with the bot token
+    # (the webhook is the way back if Slack refuses that) and chai-bot is asked, in a reply, to look at the failure.
+    bot: BotConfig | None = None
 
 
 class QuarantineConfig(_Strict):

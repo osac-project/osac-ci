@@ -32,7 +32,18 @@ from osac_ci.service.history import FileSink, History
 from osac_ci.service.merges import PASSING, REV, VERDICTS, Merge, Merged, MergeLog, read_merge, results_on
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.notify import KINDS as FAILURE_KINDS
-from osac_ci.service.notify import Cascade, Failure, Slack, failure_of, group_message, message, watched_names
+from osac_ci.service.notify import (
+    Cascade,
+    Failure,
+    Slack,
+    SlackBot,
+    chai_group_request,
+    chai_request,
+    failure_of,
+    group_message,
+    message,
+    watched_names,
+)
 from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import E2E_SUM, GATE, CiState, Policies, apply, gate, read_run, reconcile
@@ -132,6 +143,7 @@ class Service:
         clock: Callable[[], float] | None = None,
         cost_fn: Callable[[], costs.CostSnapshot] | None = None,
         slack: Slack | None = None,
+        bot: SlackBot | None = None,
     ) -> None:
         self.meter = Meter(clock or time.time)
         self.config, self._secret, self._clients = config, secret, Metered(clients, self.meter)
@@ -146,6 +158,7 @@ class Service:
         self._capacity_failed: dict[str, str] = {}  # by what was read: the failure said, so that it is said once
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._slack = slack
+        self._bot = bot  # the bot token: the message is threaded and chai-bot is asked to look at the failure
         window = (config.notify.group_minutes if config.notify else 30) * 60.0
         self._cascade_window = window
         self._cascade = Cascade(config.notify.group_after if config.notify else 3, window)
@@ -164,6 +177,7 @@ class Service:
         self.queue_failures: Counter[tuple[str, str]] = Counter()  # failed queue entries by (repository, kind of job)
         self.failed_entries: Counter[str] = Counter()  # failed queue entries by repository, each counted once
         self.slack_posts: Counter[str] = Counter()  # the messages to Slack by result: sent | failed
+        self.chai_pings: Counter[str] = Counter()  # the requests to chai-bot by result: sent | failed
         self._told: OrderedDict[str, None] = OrderedDict()  # failed entries told in this process
         self._raw_say = say
         self._now = clock or time.time
@@ -314,6 +328,8 @@ class Service:
             f'autopilot_slack_messages_total{{result="{r}"}} {self.slack_posts.get(r, 0)}'
             for r in ("sent", "failed", "filtered", "grouped")
         ]
+        lines += ["# TYPE autopilot_chai_pings_total counter"]
+        lines += [f'autopilot_chai_pings_total{{result="{r}"}} {self.chai_pings.get(r, 0)}' for r in ("sent", "failed")]
         return lines
 
     def merge_log(self) -> MergeLog:
@@ -1088,10 +1104,34 @@ class Service:
         if said.what == "group":
             self._say("queue-failure-cascade", repo=repo, jobs=list(said.jobs), prs=list(said.prs))
         body = group_message(repo, said, self._cascade_window) if said.what == "group" else message(failure)
+        if self._bot is not None:
+            ts, problem = self._bot.post(body)
+            if not problem:
+                self.slack_posts["sent"] += 1
+                self._ask_chai(repo, failure, said, ts)
+                return
+            self._say("slack-error", repo=repo, pr=failure.pr, error=problem, via="bot")  # the webhook is the way back
         problem = self._slack.send(body)
         self.slack_posts["failed" if problem else "sent"] += 1
         if problem:
             self._say("slack-error", repo=repo, pr=failure.pr, error=problem)
+
+    def _ask_chai(self, repo: str, failure: Failure, said: Any, ts: str) -> None:
+        """Reply under the message that was posted and ask chai-bot to look at the failure (see ``notify.ASK``). It is
+        one reply for each message, so a group of failures is one request. A reply that fails is counted and said and
+        stops nothing."""
+        assert self._bot is not None
+        text = (
+            chai_group_request(self._bot.mention, repo, said)
+            if said.what == "group"
+            else chai_request(self._bot.mention, failure)
+        )
+        problem = self._bot.reply(ts, text)
+        self.chai_pings["failed" if problem else "sent"] += 1
+        if problem:
+            self._say("chai-ping-error", repo=repo, pr=failure.pr, error=problem)
+        else:
+            self._say("chai-ping", repo=repo, pr=failure.pr, group=said.what == "group")
 
     def _entry(self, repo: str, sha: str) -> None:
         settings = self.config.repos[repo]
@@ -1277,6 +1317,22 @@ def check_token_allowed(config: Config, token: str) -> None:
         raise ConfigError("a person's token is only for a dry run: the service acts as the app")
 
 
+def bot_from(config: Config) -> SlackBot | None:
+    """The bot of the ``notify.bot`` section, or ``None`` when there is none. A token or an id that is not one is an
+    error now, not at the first failure."""
+    if not config.notify or not config.notify.bot:
+        return None
+    asked = config.notify.bot
+    try:
+        return SlackBot(
+            read_secret(asked.token_file).decode(),
+            read_secret(asked.channel_id_file).decode(),
+            read_secret(asked.chai_user_id_file).decode(),
+        )
+    except ValueError as exc:
+        raise ConfigError(f"notify.bot: {exc}") from exc
+
+
 def serve(config_path: Path, token: str = "") -> int:
     """Run until SIGTERM. ``token`` (a person's token) replaces the app's tokens for a local trial: allowed only with
     ``dry_run``, since such a run must not write anything as that person."""
@@ -1301,7 +1357,7 @@ def serve(config_path: Path, token: str = "") -> int:
         slack = Slack(read_secret(config.notify.slack_webhook_file).decode()) if config.notify else None
     except ValueError as exc:  # not a Slack address: say so now, not at the first failure
         raise ConfigError(f"notify.slack_webhook_file: {exc}") from exc
-    service = Service(config, read_secret(config.webhook_secret_file), clients, slack=slack)
+    service = Service(config, read_secret(config.webhook_secret_file), clients, slack=slack, bot=bot_from(config))
     service.etags = cache
     start_workers(service.dirty, config.workers, service.handle, service.failed)
     stop = threading.Event()

@@ -68,6 +68,18 @@ not the pull requests") and the failures of that job that follow are not sent un
 log has `queue-failure-cascade` and `queue-failure-grouped`; `autopilot_slack_messages_total` counts `filtered` and
 `grouped` next to `sent` and `failed`).
 
+**Asking chai-bot to look at a failure** (optional, on top of the Slack message): a webhook cannot thread a reply, so this
+takes a Slack app's bot token. Put a JSON secret in Secrets Manager with the keys `token` (xoxb-..., scope `chat:write`, the
+bot must be in the channel), `channel_id` (the channel's id, not its name) and `chai_user_id` (chai-bot's Slack member id,
+for a real mention), pass its ARN as `SlackBotSecretArn=...` and add `bot: {token_file: /tmp/autopilot/slack-bot-token,
+channel_id_file: /tmp/autopilot/slack-channel-id, chai_user_id_file: /tmp/autopilot/chai-user-id}` to the `notify` section.
+The message is then posted with the bot (the webhook stays the way back if Slack refuses it) and one reply under it asks
+chai-bot to check the reason: whether it is known, whether it only comes from other pull requests or from main (then the
+`:ignore:` reaction on the alert) or is a real failure (a ticket, the cause, a quarantine suggestion). It is one request
+for each message, so a group of failures is one. The text is `ASK` in `notify.py`. A reply that fails is counted
+(`autopilot_chai_pings_total` by `sent` and `failed`) and logged (`chai-ping`, `chai-ping-error`) and stops nothing.
+Without the parameter and the key nothing changes.
+
 One task (`DesiredCount` 0 or 1): two would both act on every pull request. Two tasks need a leader lease, which is not
 built yet; until then a failed task is replaced in about a minute.
 

@@ -14,5 +14,13 @@ printf '%s' "${AUTOPILOT_CONFIG:?the service configuration (YAML)}" > "${dir}/co
 if [ -n "${AUTOPILOT_SLACK_WEBHOOK:-}" ]; then
   printf '%s' "${AUTOPILOT_SLACK_WEBHOOK}" > "${dir}/slack-webhook"
 fi
+# Optional: a Slack bot token, the channel id and chai-bot's member id, so that the message is threaded and chai-bot is
+# asked to look at the failure (`notify.bot` of the config).
+if [ -n "${AUTOPILOT_SLACK_BOT_TOKEN:-}" ]; then
+  printf '%s' "${AUTOPILOT_SLACK_BOT_TOKEN}" > "${dir}/slack-bot-token"
+  printf '%s' "${AUTOPILOT_SLACK_CHANNEL_ID:?the channel id of the bot}" > "${dir}/slack-channel-id"
+  printf '%s' "${AUTOPILOT_CHAI_USER_ID:?the member id of chai-bot}" > "${dir}/chai-user-id"
+fi
 unset AUTOPILOT_APP_KEY AUTOPILOT_WEBHOOK_SECRET AUTOPILOT_CONFIG AUTOPILOT_SLACK_WEBHOOK
+unset AUTOPILOT_SLACK_BOT_TOKEN AUTOPILOT_SLACK_CHANNEL_ID AUTOPILOT_CHAI_USER_ID
 exec osac-ci serve --config "${dir}/config.yml"
