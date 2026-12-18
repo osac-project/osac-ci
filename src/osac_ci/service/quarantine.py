@@ -31,6 +31,49 @@ TICKET = re.compile(r"^OSAC-\d+$")
 REQUIRED = ("suite", "test", "ticket", "owner", "since")
 MAX_BYTES = 256 * 1024  # the gate refuses a bigger file too
 
+# The working groups an entry is counted under (the ``owner`` of an entry is free text: ``wg-vmaas``, ``Metering``).
+# A group is a name and the other names its owners go by; ``wg-`` and the case are ignored. An owner that matches none
+# is counted as ``other`` and is shown, so that a misspelt owner is seen and not lost.
+OTHER = "other"
+DEFAULT_GROUPS: dict[str, tuple[str, ...]] = {
+    "bmaas": (),
+    "vmaas": (),
+    "core": (),
+    "maas": (),
+    "networking": ("connectivity",),  # the team is wg-connectivity
+    "storage": (),
+    "caas": (),
+    "metering": (),
+    "infra": (),
+}
+GROUP_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _key(owner: str) -> str:
+    """An owner as compared: lower case, no ``wg-`` / ``wg_`` / ``wg `` in front, no space around."""
+    return re.sub(r"^wg[-_ ]", "", owner.strip().lower())
+
+
+def check_groups(groups: Mapping[str, Sequence[str]]) -> None:
+    """Raises ``ValueError`` for groups that cannot be told apart: a name that is not a plain lower case label, the
+    reserved ``other``, or one owner name claimed by two groups."""
+    claimed: dict[str, str] = {}
+    for name, aliases in groups.items():
+        if not GROUP_NAME.match(name) or name == OTHER:
+            raise ValueError(f"group {name!r} must be a lower case label (letters, digits, -), and not {OTHER!r}")
+        for owner in (name, *aliases):
+            if claimed.setdefault(_key(owner), name) != name:
+                raise ValueError(f"owner {owner!r} is claimed by groups {claimed[_key(owner)]!r} and {name!r}")
+
+
+def group_of(owner: str, groups: Mapping[str, Sequence[str]]) -> str:
+    """The working group of an owner: the group whose name or alias it matches, else ``other``."""
+    key = _key(owner)
+    for name, aliases in groups.items():
+        if key in {_key(name), *(_key(alias) for alias in aliases)}:
+            return name
+    return OTHER
+
 
 class QuarantineError(ValueError):
     """The list is there but cannot be used."""
@@ -114,8 +157,11 @@ def read(client: GitHubClient, repo: str, path: str, ref: str) -> tuple[str, str
 class Quarantine:
     """What was last seen of the list. ``refresh`` reads it; ``lines`` are the numbers for ``/metrics``."""
 
-    def __init__(self, repo: str, path: str, ref: str, old_days: int) -> None:
+    def __init__(
+        self, repo: str, path: str, ref: str, old_days: int, groups: Mapping[str, Sequence[str]] | None = None
+    ) -> None:
         self.repo, self.path, self.ref, self.old_days = repo, path, ref, old_days
+        self.groups: Mapping[str, Sequence[str]] = DEFAULT_GROUPS if groups is None else groups
         self._lock = threading.Lock()
         self._entries: tuple[Entry, ...] = ()
         self._sha = ""
@@ -156,8 +202,9 @@ class Quarantine:
             return self._entries
 
     def lines(self, today: datetime.date, now: float) -> list[str]:
-        """The gauges: whether the list is fine, when it was last read and changed, the entries by suite and owner, and
-        the age of each entry (a series for each, which is as many as the list has: it is a short list)."""
+        """The gauges: whether the list is fine, when it was last read and changed, the entries by suite and owner, the
+        age of each entry (a series for each, which is as many as the list has: it is a short list), and the same by
+        working group: one series of each for every group, ``other`` too, also at 0, so that a graph has no gaps."""
         with self._lock:
             entries, problem, known = self._entries, self._problem, self._known
             read_at, changed_at = self._read_at, self._changed_at
@@ -171,18 +218,35 @@ class Quarantine:
             f"autopilot_quarantine_list_changed_timestamp_seconds {int(changed_at)}",
             "# TYPE autopilot_quarantine_tests gauge",
         ]
-        counted: dict[tuple[str, str], int] = {}
-        for entry in entries:
-            counted[(entry.suite, entry.owner)] = counted.get((entry.suite, entry.owner), 0) + 1
+        groups = [group_of(e.owner, self.groups) for e in entries]
+        counted: dict[tuple[str, str, str], int] = {}
+        for entry, group in zip(entries, groups, strict=True):
+            key = (entry.suite, entry.owner, group)
+            counted[key] = counted.get(key, 0) + 1
         lines += [
-            f'autopilot_quarantine_tests{{suite="{_label(s)}",owner="{_label(o)}"}} {n}'
-            for (s, o), n in sorted(counted.items())
+            f'autopilot_quarantine_tests{{suite="{_label(s)}",owner="{_label(o)}",group="{g}"}} {n}'
+            for (s, o, g), n in sorted(counted.items())
         ]
         lines += ["# TYPE autopilot_quarantine_entry_age_days gauge"]
         lines += [
             f'autopilot_quarantine_entry_age_days{{suite="{_label(e.suite)}",ticket="{_label(e.ticket)}",'
-            f'owner="{_label(e.owner)}",id="{e.ident}"}} {age}'
-            for e, age in zip(entries, ages, strict=True)
+            f'owner="{_label(e.owner)}",group="{g}",id="{e.ident}"}} {age}'
+            for e, g, age in zip(entries, groups, ages, strict=True)
+        ]
+        by_group: dict[str, list[int]] = {name: [] for name in (*self.groups, OTHER)}
+        for group, age in zip(groups, ages, strict=True):
+            by_group[group].append(age)
+        lines += ["# TYPE autopilot_quarantine_group_tests gauge"]
+        lines += [f'autopilot_quarantine_group_tests{{group="{g}"}} {len(a)}' for g, a in by_group.items()]
+        lines += ["# TYPE autopilot_quarantine_group_oldest_age_days gauge"]
+        lines += [
+            f'autopilot_quarantine_group_oldest_age_days{{group="{g}"}} {max(a, default=0)}'
+            for g, a in by_group.items()
+        ]
+        lines += ["# TYPE autopilot_quarantine_group_over_age gauge"]
+        lines += [
+            f'autopilot_quarantine_group_over_age{{group="{g}"}} {sum(1 for x in a if x > self.old_days)}'
+            for g, a in by_group.items()
         ]
         lines += [
             "# TYPE autopilot_quarantine_oldest_age_days gauge",

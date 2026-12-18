@@ -150,7 +150,9 @@ class Service:
         self._cascade_window = window
         self._cascade = Cascade(config.notify.group_after if config.notify else 3, window)
         self.quarantine: quarantine_mod.Quarantine | None = (
-            quarantine_mod.Quarantine(*(getattr(config.quarantine, k) for k in ("repo", "path", "ref", "old_days")))
+            quarantine_mod.Quarantine(
+                *(getattr(config.quarantine, k) for k in ("repo", "path", "ref", "old_days", "groups"))
+            )
             if config.quarantine
             else None
         )

@@ -185,8 +185,8 @@ def test_the_numbers_say_whether_the_list_is_fine_what_is_on_it_and_how_old() ->
     watching.refresh(files, 1000.0)  # type: ignore[arg-type]
     text = "\n".join(watching.lines(TODAY, 1000.0))
     assert "autopilot_quarantine_list_ok 1" in text
-    assert 'autopilot_quarantine_tests{suite="e2e",owner="wg-vmaas"} 1' in text
-    assert 'autopilot_quarantine_tests{suite="it-fulfillment-service",owner="Metering"} 1' in text
+    assert 'autopilot_quarantine_tests{suite="e2e",owner="wg-vmaas",group="vmaas"} 1' in text
+    assert 'autopilot_quarantine_tests{suite="it-fulfillment-service",owner="Metering",group="metering"} 1' in text
     ages = [line for line in text.splitlines() if line.startswith("autopilot_quarantine_entry_age_days{")]
     assert sorted(line.rsplit(" ", 1)[1] for line in ages) == ["3", "49"]
     assert all('ticket="OSAC-' in line and 'id="' in line for line in ages)
@@ -318,4 +318,91 @@ def test_an_entry_is_over_its_age_the_day_after_the_limit_not_on_it() -> None:
         + f"  - suite: e2e\n    test: b\n    ticket: OSAC-2\n    owner: x\n    since: {after}\n"
     )
     watching.refresh(files, 1.0)  # type: ignore[arg-type]
-    assert "autopilot_quarantine_over_age 1" in "\n".join(watching.lines(TODAY, 1.0))
+    text = "\n".join(watching.lines(TODAY, 1.0))
+    assert "autopilot_quarantine_over_age 1" in text
+    assert 'autopilot_quarantine_group_over_age{group="other"} 1' in text, "the group counts it on the same day"
+    assert 'autopilot_quarantine_group_tests{group="other"} 2' in text
+
+
+# --- the working groups -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("owner", "group"),
+    [
+        ("wg-vmaas", "vmaas"),
+        ("Metering", "metering"),
+        ("WG-BMaaS", "bmaas"),
+        ("  wg_core ", "core"),
+        ("wg-connectivity", "networking"),
+        ("networking", "networking"),
+        ("wg-ui", "other"),
+        ("team-fulfillment", "other"),
+        ("wgvmaas", "other"),
+        ("vmaas-ish", "other"),
+    ],
+)
+def test_an_owner_is_counted_under_the_group_it_names_by_case_and_wg_prefix_else_other(owner: str, group: str) -> None:
+    assert q.group_of(owner, q.DEFAULT_GROUPS) == group
+
+
+def test_the_default_groups_are_the_nine_working_groups() -> None:
+    assert list(q.DEFAULT_GROUPS) == [
+        "bmaas", "vmaas", "core", "maas", "networking", "storage", "caas", "metering", "infra",
+    ]  # fmt: skip
+    q.check_groups(q.DEFAULT_GROUPS)
+
+
+@pytest.mark.parametrize(
+    ("groups", "why"),
+    [
+        ({"other": []}, "other"),
+        ({"Has Space": []}, "lower case"),
+        ({"a": ["x"], "b": ["wg-X"]}, "claimed by groups"),
+        ({"a": [], "wg-a": []}, "lower case|claimed"),
+        ({"a": ["b"], "b": []}, "claimed by groups"),
+    ],
+)
+def test_groups_that_cannot_be_told_apart_are_refused(groups: dict[str, list[str]], why: str) -> None:
+    with pytest.raises(ValueError, match=why):
+        q.check_groups(groups)
+
+
+def test_every_group_has_a_series_also_at_zero_and_an_unknown_owner_is_other() -> None:
+    files, watching = Files(), watch(old_days=30)
+    files.text = GOOD + "  - suite: e2e\n    test: u\n    ticket: OSAC-9\n    owner: wg-ui\n    since: 2026-12-17\n"
+    watching.refresh(files, 1.0)  # type: ignore[arg-type]
+    text = "\n".join(watching.lines(TODAY, 1.0))
+    for name in (*q.DEFAULT_GROUPS, "other"):
+        for metric in ("tests", "oldest_age_days", "over_age"):
+            assert f'autopilot_quarantine_group_{metric}{{group="{name}"}} ' in text, (name, metric)
+    assert 'autopilot_quarantine_group_tests{group="vmaas"} 1' in text
+    assert 'autopilot_quarantine_group_tests{group="metering"} 1' in text
+    assert 'autopilot_quarantine_group_tests{group="other"} 1' in text
+    assert 'autopilot_quarantine_group_tests{group="bmaas"} 0' in text
+    assert 'autopilot_quarantine_group_oldest_age_days{group="metering"} 49' in text
+    assert 'autopilot_quarantine_group_oldest_age_days{group="storage"} 0' in text
+    assert 'autopilot_quarantine_group_over_age{group="metering"} 1' in text
+    assert 'autopilot_quarantine_group_over_age{group="vmaas"} 0' in text
+    ages = [line for line in text.splitlines() if line.startswith("autopilot_quarantine_entry_age_days{")]
+    assert any('owner="wg-ui",group="other"' in line for line in ages)
+
+
+def test_before_the_list_is_read_the_groups_are_all_zero() -> None:
+    text = "\n".join(watch().lines(TODAY, 0.0))
+    assert text.count("autopilot_quarantine_group_tests{") == len(q.DEFAULT_GROUPS) + 1
+    assert all(line.endswith(" 0") for line in text.splitlines() if line.startswith("autopilot_quarantine_group_"))
+
+
+def test_the_configured_groups_replace_the_default_and_must_be_distinct() -> None:
+    custom = parse_config(CONFIG.replace("old_days: 10", "old_days: 10, groups: {ui: [frontend], ops: []}"))
+    assert custom.quarantine is not None and custom.quarantine.groups == {"ui": ["frontend"], "ops": []}
+    files, said = Files(), []
+    svc = service(files, said, CONFIG.replace("old_days: 10", "old_days: 10, groups: {metering: [Billing]}"))
+    svc.refresh_quarantine()
+    text = svc.metrics()
+    assert 'autopilot_quarantine_group_tests{group="metering"} 1' in text
+    assert 'autopilot_quarantine_group_tests{group="vmaas"}' not in text and 'group="other"} 1' in text
+    with pytest.raises(ConfigError, match="claimed by groups"):
+        parse_config(CONFIG.replace("old_days: 10", "old_days: 10, groups: {a: [x], b: [X]}"))
+    assert parse_config(CONFIG).quarantine is not None and parse_config(CONFIG).quarantine.groups is None  # type: ignore[union-attr]

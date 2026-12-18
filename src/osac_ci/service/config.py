@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from osac_ci import yamlio
+from osac_ci.service import quarantine
 
 
 class _Strict(BaseModel):
@@ -142,6 +143,17 @@ class QuarantineConfig(_Strict):
     old_days: int = Field(
         default=30, ge=1
     )  # an entry older than this is counted as over its age (a quarantine is temporary)
+    # The working groups the entries are counted under: a name and the other names its owners go by (``wg-`` and case
+    # ignored). Absent: bmaas, vmaas, core, maas, networking (wg-connectivity), storage, caas, metering, infra. An owner
+    # that matches none is counted as ``other``. Giving the key replaces that list.
+    groups: dict[str, list[str]] | None = None
+
+    @field_validator("groups")
+    @classmethod
+    def _distinct(cls, value: dict[str, list[str]] | None) -> dict[str, list[str]] | None:
+        if value is not None:
+            quarantine.check_groups(value)
+        return value
 
     @field_validator("path")
     @classmethod
