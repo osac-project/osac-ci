@@ -115,12 +115,12 @@ def answer(comment_id: int, login: str, text: str, command: Command) -> str:
     """The comment that answers: the marker (which says whose comment it answers), who is told, the answer, and how to
     ask again. It never starts a line with the handle, so it cannot be taken for a command."""
     who = f"@{login} " if login else ""
+    head = f"<!-- autopilot:answer:{comment_id} -->\n{who}{text}"
+    if command.name in ("help", "unknown"):
+        return head  # the answer is the list: no line to say how to ask for it
     typed = f"{HANDLE} {command.word}".strip() if command.word else HANDLE
     asked = f"`{typed.replace('`', '')}`"
-    return (
-        f"<!-- autopilot:answer:{comment_id} -->\n{who}{text}\n\n"
-        f"<sub>Answer to {asked}. Other commands: ``{HANDLE} help``.</sub>"
-    )
+    return f"{head}\n\n<sub>Answer to {asked}. Other commands: ``{HANDLE} help``.</sub>"
 
 
 HELP = f"""The commands (an organization member writes one at the start of a line of a comment):

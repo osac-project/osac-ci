@@ -460,3 +460,10 @@ def test_without_a_history_a_comment_is_still_answered_once(tmp_path: Path) -> N
     ask(service, gh, "@ci-autopilot help", 1)
     service.handle(("cmd", "o/r", 1))
     assert len(gh.posts) == 1
+
+
+def test_an_answer_that_is_the_list_has_no_footer_pointing_at_the_list() -> None:
+    assert "Answer to" not in c.answer(1, "dev", c.HELP, c.Command("help", "", "help"))
+    assert "Answer to" not in c.answer(1, "dev", c.unknown("x"), c.Command("unknown", "", "x"))
+    other = c.answer(1, "dev", "text", c.Command("status", "", "why"))
+    assert other.endswith("<sub>Answer to `@ci-autopilot why`. Other commands: ``@ci-autopilot help``.</sub>")
