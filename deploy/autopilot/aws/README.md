@@ -47,7 +47,8 @@ restart) and a pull request gets at most six answers in ten minutes. The log has
 **Tokens limited to what the service uses** (optional, recommended): by default a token of the service carries
 everything the app holds on every repository it is installed on, and only the allowlist of the writer limits what the
 service does with it. `app.token_permissions` (a map of permission to `read` or `write`; a write is only accepted for
-`actions`, `checks`, `issues`, `pull_requests` and `statuses`) and `app.token_for_one_repository: true` ask GitHub for a
+`actions`, `checks`, `issues`, `pull_requests` and `statuses`; the service needs `pull_requests: write` for the panel comment
+and the answers to commands, because GitHub asks for it for a comment on a pull request) and `app.token_for_one_repository: true` ask GitHub for a
 token with exactly those permissions for the one repository it is for, so granting the app more later (a `contents:
 write` someone adds for another use) does not reach this service. An installation that does not hold a named permission
 refuses the token (the log has the error), so the first deploy with it is watched; to go back, remove the two keys.
