@@ -1074,6 +1074,19 @@ def repeat(
             say("error", key=[what], error=f"{type(exc).__name__}: {exc}")
 
 
+def first_then_repeat(
+    stop: threading.Event, what: str, seconds: float, work: Callable[[], None], say: Callable[..., None]
+) -> None:
+    """Do ``work`` once at once (a start reads what it shows without waiting a whole period), then every ``seconds``.
+    The first round is guarded like the others: one that raises must not end the thread, or nothing would ever read
+    it again."""
+    try:
+        work()
+    except Exception as exc:  # noqa: BLE001
+        say("error", key=[what], error=f"{type(exc).__name__}: {exc}")
+    repeat(stop, what, seconds, work, say)
+
+
 def check_token_allowed(config: Config, token: str) -> None:
     """A person's token replaces the app's, so it may only be used where nothing is written: in every repository."""
     if token and not all(config.is_dry(r) for r in config.repos):
@@ -1116,33 +1129,25 @@ def serve(config_path: Path, token: str = "") -> int:
     threading.Thread(target=sweeping_queue, name="queue-sweep", daemon=True).start()
     catching_up = forever("catch-up", CATCH_UP_SECONDS, service.catch_up)
     threading.Thread(target=catching_up, name="catch-up", daemon=True).start()
-    counting = forever("capacity", CAPACITY_SECONDS, service.refresh_capacity)
-
-    def count_tasks() -> None:
-        service.refresh_capacity()  # a start reads it once at once, then every minute
-        counting()
-
-    threading.Thread(target=count_tasks, name="capacity", daemon=True).start()
-    if config.quarantine:
-        watching = forever("quarantine", config.quarantine.refresh_seconds, service.refresh_quarantine)
-
-        def watch_quarantine() -> None:
-            try:
-                service.refresh_quarantine()  # a start reads it once at once, then every few minutes
-            except Exception as exc:  # noqa: BLE001 - a watch that failed once must still come round again
-                log("quarantine-error", repo=config.quarantine.repo if config.quarantine else "", error=str(exc)[:300])
-            watching()
-
-        threading.Thread(target=watch_quarantine, name="quarantine", daemon=True).start()
-    if config.cost:
-        cost_seconds = config.cost.refresh_hours * 3600
-        every_so_often = forever("cost", cost_seconds, service.refresh_cost)
-
-        def costing() -> None:
-            service.refresh_cost()  # a start reads it once at once, then every so often
-            every_so_often()
-
-        threading.Thread(target=costing, name="cost", daemon=True).start()
+    threading.Thread(
+        target=lambda: first_then_repeat(stop, "capacity", CAPACITY_SECONDS, service.refresh_capacity, log),
+        name="capacity",
+        daemon=True,
+    ).start()
+    if (watch := config.quarantine) is not None:
+        threading.Thread(
+            target=lambda: first_then_repeat(
+                stop, "quarantine", watch.refresh_seconds, service.refresh_quarantine, log
+            ),
+            name="quarantine",
+            daemon=True,
+        ).start()
+    if (spend := config.cost) is not None:
+        threading.Thread(
+            target=lambda: first_then_repeat(stop, "cost", spend.refresh_hours * 3600, service.refresh_cost, log),
+            name="cost",
+            daemon=True,
+        ).start()
     if config.relay_url:
         secret = read_secret(config.webhook_secret_file)
         threading.Thread(

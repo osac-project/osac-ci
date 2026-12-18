@@ -1911,3 +1911,24 @@ def test_the_panel_of_a_queue_entry_says_whose_it_is(policy: Any) -> None:
     plan = look_entry(api, policy)
     panel = next(c.summary for c in plan.checks if c.name == "CI Autopilot")
     assert "merge queue entry of pull request #" in panel and "| CI | Failed | failed: unit; running: lint |" in panel
+
+
+def test_a_first_round_that_raises_does_not_end_the_thread_that_reads_it_again() -> None:
+    """The cost, the capacity and the quarantine are read once at a start: a failure of that first read (a cut-off
+    answer from Cost Explorer) once ended the thread and nothing read them again."""
+    stop = threading.Event()
+    said: list[dict[str, Any]] = []
+    calls: list[int] = []
+
+    def work() -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise http.client.IncompleteRead(b"")
+        if len(calls) == 3:
+            stop.set()
+
+    server.first_then_repeat(stop, "cost", 0.01, work, lambda kind, **f: said.append({"kind": kind, **f}))
+    assert len(calls) == 3, "once at the start, then the rounds"
+    assert (
+        [s["kind"] for s in said] == ["error"] and said[0]["key"] == ["cost"] and "IncompleteRead" in said[0]["error"]
+    )
