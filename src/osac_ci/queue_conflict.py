@@ -28,7 +28,7 @@ from typing import Any
 
 from osac_ci.github.api import GitHubClient, GitHubError, check_repo, get
 from osac_ci.manual_run import BOT_LOGIN, refresh_status
-from osac_ci.queue_notice import comment_text
+from osac_ci.queue_notice import comment_text, not_removed_text
 
 SHA = re.compile(r"[0-9a-f]{40}")
 FILES_MAX = 200  # conflicting files kept: a conflict this wide is told as "many files"
@@ -334,7 +334,7 @@ def run(
         _mutate(client, DEQUEUE, queued.node_id, "taking it out of the merge queue")
     except GitHubError:
         if comment_id is not None:
-            client.request("DELETE", f"/repos/{repo}/issues/comments/{comment_id}")  # it was not true after all
+            _retract(client, repo, comment_id, not_removed_text(queued.author, conflict.with_prs, queued.base))
         raise
     done.append("took it out of the merge queue")
     try:
@@ -342,12 +342,31 @@ def run(
     except GitHubError:
         # It is out of the queue, so the comment stays; it must not say what did not happen.
         if comment_id is not None:
-            client.request("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", body={"body": said(False)})
+            _edit(client, repo, comment_id, said(False))
         raise
     done.append("turned auto-merge off")
     refreshed = refresh_status(client, repo, number, bot=bot, edit_client=edit_client, org_client=org_client)
     done.append(f"status block {refreshed}")
     return Outcome("removed", detail, conflict, tuple(done))
+
+
+def _edit(client: GitHubClient, repo: str, comment_id: object, text: str) -> bool:
+    """Change a comment. Whatever goes wrong here must not hide the error that made it necessary, so it is only said."""
+    try:
+        return client.request("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", body={"body": text}).status == 200
+    except GitHubError:
+        return False
+
+
+def _retract(client: GitHubClient, repo: str, comment_id: object, apology: str) -> None:
+    """The comment said the pull request was taken out and it was not: delete it, or when it cannot be deleted make
+    it say what is true (without the marker, so the status block does not read it as a removal)."""
+    try:
+        if client.request("DELETE", f"/repos/{repo}/issues/comments/{comment_id}").status in (204, 404):
+            return
+    except GitHubError:
+        pass
+    _edit(client, repo, comment_id, apology)
 
 
 def _base_tip(client: GitHubClient, repo: str, branch: str) -> str:

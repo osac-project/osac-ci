@@ -88,6 +88,18 @@ def comment_text(
     return "\n".join(lines)
 
 
+def not_removed_text(author: str, with_prs: Sequence[int], base: str) -> str:
+    """What the comment says when the removal failed after it was posted and it could not be deleted. It has no marker:
+    it is not a notice of a removal, and nothing reads it as one."""
+    who = f"@{author} " if LOGIN.fullmatch(author) else ""
+    ahead = _refs(with_prs) if with_prs else "the pull requests ahead of it"
+    return (
+        f"{who}A merge conflict with {ahead} was found when this pull request was queued, but taking it out of the "
+        f"merge queue failed, so it is still queued. GitHub will remove it itself; "
+        f"rebase on `{base}` to fix the conflict."
+    )
+
+
 def read_notice(comments: Iterable[Mapping[str, object]], sha: str, bot: str) -> Notice | None:
     """The newest notice of the app for this head commit, or None. Only the app's own comment counts: a comment of
     anyone else with the marker says nothing."""
