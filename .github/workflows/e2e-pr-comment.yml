@@ -105,11 +105,10 @@ jobs:
           app-id: ${{ inputs.app-id }}
           private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}
           permission-pull-requests: write  # turns auto-merge off, comments
-          # Taking a pull request out of the merge queue needs this pair (tried on the rehearsal: refused with either missing).
-          # The app holds both; no code of the pull request runs in the job.
+          # Taking a pull request out of the merge queue: refused with merge queues write and contents read, taken with
+          # both write (tried on the rehearsal). The app holds both; no code of the pull request runs in the job.
           permission-merge-queues: write
           permission-contents: write
-
           permission-issues: write  # edits the control comment
           permission-checks: read  # the status block reads the checks
           permission-members: read
