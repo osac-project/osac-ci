@@ -41,6 +41,14 @@ parameter nothing is sent; the failures are still counted (`autopilot_queue_fail
 unit, integration, e2e, other), logged (`queue-failure`, with the pull request and each failed job and step) and recorded
 in the history. A merge conflict or a removal is not a failure and tells nothing.
 
+The channel is kept quiet in two ways. Only the tests are sent by default (`notify.kinds`: unit, integration, e2e and a
+failure that names no job; add `other` to send lint and build failures too): all failures are still counted
+(`autopilot_queue_failures_total`), logged and recorded. And when the same job fails on `group_after` (3) different pull
+requests within `group_minutes` (30), one message says so ("the same failure on 3 entries: main or the infrastructure,
+not the pull requests") and the failures of that job that follow are not sent until it has stopped for that long (the
+log has `queue-failure-cascade` and `queue-failure-grouped`; `autopilot_slack_messages_total` counts `filtered` and
+`grouped` next to `sent` and `failed`).
+
 One task (`DesiredCount` 0 or 1): two would both act on every pull request. Two tasks need a leader lease, which is not
 built yet; until then a failed task is replaced in about a minute.
 

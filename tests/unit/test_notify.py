@@ -331,3 +331,174 @@ def test_the_notify_section_names_only_repositories_the_service_serves() -> None
     with pytest.raises(ConfigError, match="x/y"):
         parse_config(config.replace("[o/r]", "[x/y]"))
     assert not parse_config(config.replace("notify:", "#notify:")).notifies("o/r")
+
+
+# --- keeping the channel quiet ---------------------------------------------------------------------------------------
+
+MIN = 60.0
+
+
+def test_a_job_failing_on_the_third_different_pull_request_is_one_group_message_and_then_quiet() -> None:
+    cascade = notify.Cascade(after=3, window=30 * MIN)
+    names = ["pre-commit / pre-commit"]
+    assert cascade.judge("o/r", 1, names, 0.0).what == "send"
+    assert cascade.judge("o/r", 2, names, 5 * MIN).what == "send"
+    third = cascade.judge("o/r", 3, names, 12 * MIN)
+    assert (third.what, third.jobs, third.prs) == ("group", ("pre-commit / pre-commit",), (1, 2, 3))
+    assert third.seconds == 12 * MIN, "how long it has been going on: from the first of the three"
+    assert cascade.judge("o/r", 4, names, 14 * MIN).what == "quiet"
+    assert cascade.judge("o/r", 5, names, 40 * MIN).what == "quiet", "still failing within the window of the last one"
+
+
+def test_once_the_job_has_stopped_failing_for_the_window_the_next_failure_is_told_again() -> None:
+    cascade = notify.Cascade(after=3, window=30 * MIN)
+    names = ["j"]
+    for n, at in enumerate((0, 1, 2, 3), 1):
+        cascade.judge("o/r", n, names, at * MIN)
+    assert cascade.judge("o/r", 9, names, 3 * MIN + 31 * MIN).what == "send", "a quiet half hour ends the group"
+    assert cascade.judge("o/r", 10, names, 40 * MIN).what == "send"
+    assert cascade.judge("o/r", 11, names, 41 * MIN).what == "group", "and a new cascade starts from three again"
+
+
+def test_failures_spread_over_more_than_the_window_never_make_a_group() -> None:
+    cascade = notify.Cascade(after=3, window=30 * MIN)
+    verdicts = [cascade.judge("o/r", n, ["j"], n * 31 * MIN).what for n in range(1, 8)]
+    assert set(verdicts) == {"send"}
+
+
+def test_the_same_pull_request_failing_again_is_not_a_second_failure_and_jobs_and_repositories_are_apart() -> None:
+    cascade = notify.Cascade(after=3, window=30 * MIN)
+    assert [cascade.judge("o/r", 1, ["j"], n * MIN).what for n in range(5)] == ["send"] * 5
+    assert cascade.judge("o/r", 2, ["j"], 6 * MIN).what == "send"
+    assert cascade.judge("o/other", 3, ["j"], 7 * MIN).what == "send", "another repository"
+    assert cascade.judge("o/r", 4, ["other job"], 8 * MIN).what == "send", "another job"
+    assert cascade.judge("o/r", 5, ["j"], 9 * MIN).what == "group"
+
+
+def test_a_failure_with_a_job_that_is_not_in_a_cascade_is_still_told() -> None:
+    cascade = notify.Cascade(after=3, window=30 * MIN)
+    for n in range(1, 5):
+        cascade.judge("o/r", n, ["hot"], n * MIN)
+    assert cascade.judge("o/r", 5, ["hot", "new"], 6 * MIN).what == "send", "the new job is news"
+    assert cascade.judge("o/r", 6, ["hot"], 7 * MIN).what == "quiet"
+
+
+def test_which_jobs_of_a_failure_are_watched_by_the_kinds_asked_for() -> None:
+    failure = notify.failure_of(entry(ended=(job(1, "pre-commit / pre-commit", "failure"), *FAILED[:2])), "o/r")
+    assert failure is not None
+    assert notify.watched_names(failure, notify.WANTED) == [
+        "fulfillment-service unit tests",
+        "osac-operator integration tests",
+    ]
+    assert notify.watched_names(failure, ["other"]) == ["pre-commit / pre-commit"]
+    nothing = notify.failure_of(entry(ended=()), "o/r")
+    assert nothing is not None
+    assert notify.watched_names(nothing, notify.WANTED) == ["gate: CI failed: unit"], "told by what the gate said"
+    assert notify.watched_names(nothing, ["unit"]) == []
+
+
+def test_the_group_message_names_the_job_the_pull_requests_and_when_it_is_quiet_again() -> None:
+    said = notify.Said("group", ("pre-commit <x>",), (3, 4, 5), 12 * MIN)
+    text = notify.group_message("o/r", said, 30 * MIN)["text"]
+    assert "same failure on 3 merge queue entries in 12 min" in text and "*pre-commit &lt;x&gt;*" in text
+    assert "<https://github.com/o/r/pull/3|#3>, <https://github.com/o/r/pull/4|#4>" in text
+    assert "stopped for 30 min" in text
+    many = notify.Said("group", ("j",), tuple(range(1, 13)), 5 * MIN)
+    assert "and 4 more" in notify.group_message("o/r", many, 30 * MIN)["text"]
+
+
+def many(
+    tmp_path: Path, plans: dict[str, EntryPlan], slack: Slackish, said: list[dict[str, Any]], config: str = CONFIG
+) -> tuple[server.Service, list[float]]:
+    clock = [1000.0]
+    service = server.Service(
+        parse_config(config.replace("%s", str(tmp_path))),
+        b"s",
+        Clients(),  # type: ignore[arg-type]
+        policies=Policies(),  # type: ignore[arg-type]
+        reconcile_entry_fn=lambda _c, _r, sha, *_a, **_k: plans[sha],
+        apply_entry_fn=lambda *_a, **_k: (),
+        say=lambda kind, **fields: said.append({"kind": kind, **fields}),
+        slack=slack,  # type: ignore[arg-type]
+        clock=lambda: clock[0],
+    )
+    return service, clock
+
+
+def failing(number: int, name: str, kind_job: str = "") -> tuple[str, EntryPlan]:
+    sha = f"{number:040x}"
+    plan = EntryPlan(
+        "o/r",
+        sha,
+        number,
+        True,
+        CiState("failed", CI_RUN, 0, (), (), ()),
+        "running",
+        "",
+        "failed",
+        "x",
+        (),
+        (),
+        (),
+        (job(number, name, "failure"),),
+    )
+    return sha, plan
+
+
+def test_a_lint_failure_is_in_the_numbers_but_not_in_the_channel_and_a_test_failure_is_in_both(tmp_path: Path) -> None:
+    sha_a, lint = failing(1, "pre-commit / pre-commit")
+    sha_b, tests = failing(2, "fulfillment-service unit tests")
+    slack, said = Slackish(), []
+    service, _ = many(tmp_path, {sha_a: lint, sha_b: tests}, slack, said)
+    service.handle(("entry", "o/r", sha_a))
+    service.handle(("entry", "o/r", sha_b))
+    assert [("#2" in m["text"]) for m in slack.sent] == [True] and len(slack.sent) == 1
+    assert service.queue_failures[("o/r", "other")] == 1 and service.queue_failures[("o/r", "unit")] == 1
+    assert dict(service.slack_posts) == {"filtered": 1, "sent": 1}
+    assert 'autopilot_slack_messages_total{result="filtered"} 1' in service.metrics()
+
+
+def test_the_kinds_to_tell_can_be_set(tmp_path: Path) -> None:
+    sha, lint = failing(1, "pre-commit / pre-commit")
+    slack = Slackish()
+    config = CONFIG.replace("repos: [o/r]}", "repos: [o/r], kinds: [other]}")
+    service, _ = many(tmp_path, {sha: lint}, slack, [], config)
+    service.handle(("entry", "o/r", sha))
+    assert len(slack.sent) == 1
+
+
+def test_the_same_test_failing_on_many_entries_is_told_twice_then_once_as_a_group_then_not_at_all(
+    tmp_path: Path,
+) -> None:
+    plans = dict(failing(n, "fulfillment-service unit tests") for n in range(1, 7))
+    slack, said = Slackish(), []
+    service, clock = many(tmp_path, plans, slack, said)
+    for number, sha in enumerate(plans, 1):
+        clock[0] = 1000.0 + number * 5 * MIN
+        service.handle(("entry", "o/r", sha))
+    texts = [m["text"] for m in slack.sent]
+    assert len(texts) == 3 and "same failure on 3 merge queue entries" in texts[2]
+    assert "#1" in texts[0] and "#2" in texts[1], "the first two are told one by one"
+    assert dict(service.slack_posts) == {"sent": 3, "grouped": 3}
+    kinds = [s["kind"] for s in said]
+    assert kinds.count("queue-failure-cascade") == 1 and kinds.count("queue-failure-grouped") == 3
+    assert service.failed_entries["o/r"] == 6, "every failure is counted and recorded whether or not it is told"
+
+
+def test_the_grouping_can_be_tuned_and_is_validated() -> None:
+    base = CONFIG.replace("%s", "/data")
+    config = parse_config(base.replace("repos: [o/r]}", "repos: [o/r], group_after: 2, group_minutes: 10}"))
+    assert config.notify is not None and (config.notify.group_after, config.notify.group_minutes) == (2, 10)
+    assert parse_config(base).notify.group_after == 3  # type: ignore[union-attr]
+    with pytest.raises(ConfigError):
+        parse_config(base.replace("repos: [o/r]}", "repos: [o/r], group_after: 1}"))
+    with pytest.raises(ConfigError):
+        parse_config(base.replace("repos: [o/r]}", "repos: [o/r], kinds: [lint]}"))
+
+
+def test_a_seventy_minute_run_of_the_same_failure_is_three_messages_not_fourteen() -> None:
+    """The real evening of 2026-12-17: unrelated pull requests failing pre-commit one after another."""
+    cascade = notify.Cascade(after=3, window=30 * MIN)
+    said = [cascade.judge("o/r", n, ["pre-commit / pre-commit"], (n - 1) * 5 * MIN).what for n in range(1, 15)]
+    assert said == ["send", "send", "group"] + ["quiet"] * 11, "one group message, however long it goes on"
+    assert cascade.judge("o/r", 99, ["pre-commit / pre-commit"], 14 * 5 * MIN + 31 * MIN).what == "send"

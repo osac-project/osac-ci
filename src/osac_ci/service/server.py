@@ -31,7 +31,7 @@ from osac_ci.service.history import FileSink, History
 from osac_ci.service.merges import PASSING, REV, VERDICTS, Merge, Merged, MergeLog, read_merge, results_on
 from osac_ci.service.meter import Meter, Metered
 from osac_ci.service.notify import KINDS as FAILURE_KINDS
-from osac_ci.service.notify import Failure, Slack, failure_of, message
+from osac_ci.service.notify import Cascade, Failure, Slack, failure_of, group_message, message, watched_names
 from osac_ci.service.observe import observations
 from osac_ci.service.queue import apply_entry, queue_entries, reconcile_entry
 from osac_ci.service.reconcile import E2E_SUM, GATE, CiState, Policies, apply, gate, read_run, reconcile
@@ -145,6 +145,9 @@ class Service:
         self._capacity_failed: dict[str, str] = {}  # by what was read: the failure said, so that it is said once
         self._merged: OrderedDict[str, None] = OrderedDict()  # merges noted in this process (without a history)
         self._slack = slack
+        window = (config.notify.group_minutes if config.notify else 30) * 60.0
+        self._cascade_window = window
+        self._cascade = Cascade(config.notify.group_after if config.notify else 3, window)
         self.quarantine: quarantine_mod.Quarantine | None = (
             quarantine_mod.Quarantine(*(getattr(config.quarantine, k) for k in ("repo", "path", "ref", "old_days")))
             if config.quarantine
@@ -300,7 +303,8 @@ class Service:
                 )
         lines += ["# TYPE autopilot_slack_messages_total counter"]
         lines += [
-            f'autopilot_slack_messages_total{{result="{r}"}} {self.slack_posts.get(r, 0)}' for r in ("sent", "failed")
+            f'autopilot_slack_messages_total{{result="{r}"}} {self.slack_posts.get(r, 0)}'
+            for r in ("sent", "failed", "filtered", "grouped")
         ]
         return lines
 
@@ -892,9 +896,21 @@ class Service:
                 )
             except Exception as exc:  # noqa: BLE001
                 self._say("history-error", repo=repo, error=f"{type(exc).__name__}: {exc}")
-        if self._slack is None or not self.config.notifies(repo):
+        if self._slack is None or not self.config.notifies(repo) or self.config.notify is None:
             return
-        problem = self._slack.send(message(failure))
+        names = watched_names(failure, self.config.notify.kinds)
+        if not names:
+            self.slack_posts["filtered"] += 1  # a kind that is not told: it is in the log and the numbers
+            return
+        said = self._cascade.judge(repo, failure.pr, names, self._now())
+        if said.what == "quiet":
+            self.slack_posts["grouped"] += 1
+            self._say("queue-failure-grouped", repo=repo, pr=failure.pr, jobs=names)
+            return
+        if said.what == "group":
+            self._say("queue-failure-cascade", repo=repo, jobs=list(said.jobs), prs=list(said.prs))
+        body = group_message(repo, said, self._cascade_window) if said.what == "group" else message(failure)
+        problem = self._slack.send(body)
         self.slack_posts["failed" if problem else "sent"] += 1
         if problem:
             self._say("slack-error", repo=repo, pr=failure.pr, error=problem)

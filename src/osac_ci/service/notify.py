@@ -8,6 +8,11 @@ The failure is also the data of the service: the same facts go to the history, t
 repository and kind of job), whether or not Slack is set up. The message is one post to an incoming webhook. A failed
 post is counted and logged and never stops the look: the queue does not depend on it.
 
+Two things keep the channel quiet. Only the kinds of failure the configuration asks for are sent (by default the tests:
+unit, integration and e2e; a lint or a build failure is the author's to fix and stays in the log and the numbers), and
+when the same job fails on several entries in a short time (a broken main or a broken runner fails every entry that
+is built on it) one message says so and the rest of that failure is not sent until it has stopped.
+
 The text of a job name or a step is written by the repository, so it is escaped for Slack before it is sent.
 """
 
@@ -15,9 +20,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import threading
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +36,7 @@ FAILED = frozenset(
 )  # "cancelled" is what the service itself does to the rest
 SEND_TIMEOUT = 10.0
 KINDS = ("unit", "integration", "e2e", "other", "unknown")  # every kind a failure can have: /metrics lists each at 0
+WANTED = ("unit", "integration", "e2e", "unknown")  # sent by default: the tests, and a failure that names no job
 JOBS_SHOWN = 8  # more than this in one message is "and N more"; all of them are in the log
 
 
@@ -140,3 +148,84 @@ class Slack:
             return f"Slack answered HTTP {exc.code}"
         except (OSError, ValueError, http.client.HTTPException) as exc:  # a refused or dropped connection, a timeout
             return f"{type(exc).__name__}: could not reach Slack"
+
+
+def watched_names(failure: Failure, kinds: Sequence[str]) -> list[str]:
+    """The jobs of a failure that are of a kind that is told. A failure that names no job is told by what the gate
+    said, so the same cause on two entries is one name."""
+    if not failure.jobs:
+        return [f"gate: {failure.why[:80]}"] if "unknown" in kinds else []
+    return list(dict.fromkeys(j.name for j in failure.jobs if j.kind in kinds))
+
+
+@dataclass(frozen=True)
+class Said:
+    """What to do with one failure: ``send`` it, send the ``group`` message (``jobs`` and ``prs`` say which), or stay
+    ``quiet`` (the cause was said already)."""
+
+    what: str
+    jobs: tuple[str, ...] = ()
+    prs: tuple[int, ...] = ()
+    seconds: float = 0.0  # how long the failures of the group have been going on
+
+
+class Cascade:
+    """The same job failing on many entries in a short time. Entries are built on the ones ahead of them, so a break in
+    main, or in what the runners fetch, fails each of them in turn, and each would be a message of its own. A job that
+    has failed on ``after`` different pull requests within ``window`` seconds is a cascade: the one message says so, and
+    the failures of that job that follow are quiet until it has stopped for ``window``. The state is in memory: a
+    restart forgets it and the first failures after it are told one by one again."""
+
+    def __init__(self, after: int = 3, window: float = 1800.0) -> None:
+        self._after, self._window = after, window
+        self._lock = threading.Lock()
+        self._seen: dict[tuple[str, str], deque[tuple[float, int]]] = {}  # (when, pull request), inside the window
+        self._hot: dict[tuple[str, str], float] = {}  # the jobs in a cascade, and when they last failed
+
+    def judge(self, repo: str, pr: int, names: Sequence[str], now: float) -> Said:
+        fresh: list[str] = []  # jobs that became a cascade with this failure
+        quiet: list[str] = []  # jobs that are in a cascade already
+        prs: dict[str, list[int]] = {}
+        first: dict[str, float] = {}
+        with self._lock:
+            for key in [k for k, v in self._hot.items() if now - v >= self._window]:
+                del self._hot[key]  # it stopped for the whole window: the next failure starts from nothing
+            for key in [k for k, v in self._seen.items() if not v or v[-1][0] <= now - self._window]:
+                del self._seen[key]
+            for name in names:
+                key = (repo, name)
+                if key in self._hot:
+                    self._hot[key] = now
+                    quiet.append(name)
+                    continue
+                seen = self._seen.setdefault(key, deque())
+                while seen and seen[0][0] <= now - self._window:
+                    seen.popleft()
+                seen.append((now, pr))  # the same pull request again is one pull request: ``distinct`` counts them once
+                distinct = list(dict.fromkeys(p for _, p in seen))
+                if len(distinct) >= self._after:
+                    self._hot[key] = now
+                    del self._seen[key]
+                    fresh.append(name)
+                    prs[name], first[name] = distinct, seen[0][0]
+        if fresh:
+            joined = tuple(dict.fromkeys(p for n in fresh for p in prs[n]))
+            return Said("group", tuple(fresh), joined, now - min(first[n] for n in fresh))
+        if len(quiet) < len(names):
+            return Said("send")
+        return Said("quiet")
+
+
+def group_message(repo: str, said: Said, window: float) -> dict[str, Any]:
+    pulls = ", ".join(f"<https://github.com/{repo}/pull/{n}|#{n}>" for n in said.prs[:JOBS_SHOWN])
+    more = f" and {len(said.prs) - JOBS_SHOWN} more" if len(said.prs) > JOBS_SHOWN else ""
+    jobs = ", ".join(f"*{_escape(j)}*" for j in said.jobs)
+    minutes = max(round(said.seconds / 60), 1)
+    return {
+        "text": (
+            f":warning: *The same failure on {len(said.prs)} merge queue entries in {minutes} min* in {repo}: {jobs}\n"
+            f"• {pulls}{more}\n"
+            "• Unrelated pull requests failing the same job points at main or the infrastructure, not at them. "
+            f"The next entries that fail this job are not sent until it has stopped for {round(window / 60)} min."
+        )
+    }

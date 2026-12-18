@@ -89,6 +89,18 @@ class NotifyConfig(_Strict):
 
     slack_webhook_file: Path  # holds the incoming webhook address; it is a secret
     repos: list[str] | None = None  # which repositories, from ``repos``; absent: all of them
+    # Which failures are sent (all of them are counted and recorded): the tests by default. ``other`` is a job that is
+    # neither (a lint, a build), mostly the author's to fix; ``unknown`` is a failure that names no job.
+    kinds: list[Literal["unit", "integration", "e2e", "other", "unknown"]] = [  # noqa: RUF012 - copied by pydantic
+        "unit",
+        "integration",
+        "e2e",
+        "unknown",
+    ]
+    # The same job failing on this many different pull requests within ``group_minutes`` is one message, and the
+    # failures of that job that follow are not sent until it has stopped for that long.
+    group_after: int = Field(default=3, ge=2)
+    group_minutes: int = Field(default=30, ge=1)
 
 
 class QuarantineConfig(_Strict):
