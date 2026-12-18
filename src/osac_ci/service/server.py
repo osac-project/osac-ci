@@ -21,6 +21,7 @@ from typing import Any
 
 from osac_ci.github.api import GitHubError, HttpClient, check_repo, get, paginate
 from osac_ci.service import capacity, relay
+from osac_ci.service import commands as commands_mod
 from osac_ci.service import cost as costs
 from osac_ci.service import quarantine as quarantine_mod
 from osac_ci.service.auth import AppTokens, Clients, FixedToken
@@ -153,6 +154,10 @@ class Service:
             if config.quarantine
             else None
         )
+        self.commands: Counter[tuple[str, str]] = Counter()  # answers by (command, result)
+        self._answers = commands_mod.Limiter()
+        self._answered: OrderedDict[str, None] = OrderedDict()  # comments answered in this process
+        self._retests: dict[tuple[str, str], int] = {}  # re-runs made for a (repository, commit)
         self._quarantine_said: str | None = None  # the state of the list that was last said (a problem, or ""): once
         self.queue_failures: Counter[tuple[str, str]] = Counter()  # failed queue entries by (repository, kind of job)
         self.failed_entries: Counter[str] = Counter()  # failed queue entries by repository, each counted once
@@ -276,6 +281,7 @@ class Service:
         lines += self._merge_lines()
         lines += self._queue_failure_lines()
         lines += self._quarantine_lines()
+        lines += self._command_lines()
         lines += self._cost_lines()
         lines += self._memory_lines()
         lines += self._capacity_lines()
@@ -344,11 +350,173 @@ class Service:
                 removed=quarantine_mod.describe(removed),
             )
 
+    def _command_lines(self) -> list[str]:
+        """The commands answered since the start, by command and result; every one is there from the start, at 0."""
+        if not any(r.commands for r in self.config.repos.values()):
+            return []
+        lines = ["# TYPE autopilot_commands_total counter"]
+        for name in commands_mod.NAMES:
+            for result in commands_mod.RESULTS:
+                count = self.commands.get((name, result), 0)
+                lines.append(f'autopilot_commands_total{{command="{name}",result="{result}"}} {count}')
+        return lines
+
     def _quarantine_lines(self) -> list[str]:
         if self.quarantine is None:
             return []
         today = datetime.fromtimestamp(self._now(), UTC).date()
         return self.quarantine.lines(today, self._now())
+
+    def _command_key(self, event: str, payload: Mapping[str, Any]) -> Key | None:
+        """The work for a comment that starts with a command, or None. The webhook is only a hint: who wrote it and what
+        it says is read again from GitHub when the command is carried out (``_command``)."""
+        if event != "issue_comment" or payload.get("action") != "created":
+            return None
+        repository, issue, comment = payload.get("repository"), payload.get("issue"), payload.get("comment")
+        repo = str(repository.get("full_name") or "") if isinstance(repository, Mapping) else ""
+        if repo not in self.config.repos or not self.config.repos[repo].commands:
+            return None
+        if not (isinstance(issue, Mapping) and isinstance(issue.get("pull_request"), Mapping)):
+            return None
+        if not isinstance(comment, Mapping) or not isinstance(comment.get("id"), int):
+            return None
+        sender = payload.get("sender")
+        if isinstance(sender, Mapping) and sender.get("login") == self.config.app.login:
+            return None
+        if commands_mod.parse(str(comment.get("body") or "")) is None:
+            return None
+        return ("cmd", repo, int(comment["id"]))
+
+    def _count_command(self, name: str, result: str) -> None:
+        self.commands[(name, result)] += 1
+
+    def _command(self, repo: str, comment_id: int) -> None:
+        """Answer one comment that has a command (see commands.py). It never raises: a command is a convenience."""
+        name = "unknown"
+        try:
+            name, result = self._answer_command(repo, comment_id)
+        except Exception as exc:  # noqa: BLE001
+            self._say("command-error", repo=repo, comment=comment_id, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+            result = "failed"
+        self._count_command(name, result)
+
+    def _answer_command(self, repo: str, comment_id: int) -> tuple[str, str]:
+        key = f"command:{comment_id}"
+        with self._lock:
+            if key in self._answered:
+                return "unknown", "ignored"
+            self._answered[key] = None
+            while len(self._answered) > LOOKUPS_KEPT:
+                self._answered.popitem(last=False)
+        if self.history is not None and self.history.keeps("observations") and self.history.has(repo, key):
+            return "unknown", "ignored"  # answered before a restart
+        client = self._clients.client_for(repo)
+        found = get(client, f"/repos/{check_repo(repo)}/issues/comments/{comment_id}")
+        comment: Mapping[str, Any] = found if isinstance(found, Mapping) else {}
+        command = commands_mod.parse(str(comment.get("body") or ""))
+        if command is None:
+            return "unknown", "ignored"
+        why = commands_mod.refusal(comment, self.config.app.login)
+        number = _issue_number(comment)
+        if why or number is None:
+            self._say("command-ignored", repo=repo, comment=comment_id, reason=why or "not a pull request comment")
+            return command.name, "ignored"
+        if not self._answers.allow(repo, number, self._now()):
+            self._say("command-ignored", repo=repo, comment=comment_id, pr=number, reason="too many answers")
+            return command.name, "ignored"
+        text = self._command_text(repo, number, command, client)
+        writer = Allowed(client)
+        posted = writer.request(
+            "POST",
+            f"/repos/{check_repo(repo)}/issues/{number}/comments",
+            body={"body": commands_mod.answer(comment_id, commands_mod.login_of(comment), text, command)},
+        )
+        if posted.status != 201:
+            raise GitHubError(posted.status, "posting the answer")
+        self._say(
+            "command",
+            repo=repo,
+            pr=number,
+            comment=comment_id,
+            command=command.name,
+            who=commands_mod.login_of(comment),
+        )
+        if self.history is not None:
+            self.history.observe(
+                repo, "command", number, "", key, {"command": command.name, "who": commands_mod.login_of(comment)}
+            )
+        return command.name, "answered"
+
+    def _command_text(self, repo: str, number: int, command: Any, client: Any) -> str:
+        if command.name == "help":
+            return commands_mod.HELP
+        if command.name == "unknown":
+            return commands_mod.unknown(command.word)
+        settings = self.config.repos[repo]
+        policy = self._policies.get(client, repo, settings.policy)
+        plan = self._reconcile(client, repo, number, policy, settings, app_id=self.config.app.id)
+        if command.name == "status":
+            plan, _ = self._with_flakes(repo, plan, policy.flakes)
+            gate = next((c.summary for c in plan.checks if c.name == GATE and c.summary), "")
+            return commands_mod.status(gate, "" if plan.open else "closed")
+        if not plan.open:
+            return commands_mod.status("", "closed")
+        failed = [j for j in plan.ended if j.conclusion in FAIL]
+        if command.name == "flake":
+            return self._flake_text(repo, plan, policy.flakes, failed, command.args)
+        return self._retest_text(repo, plan, client, failed, command.args)
+
+    def _flake_text(self, repo: str, plan: Any, cfg: Any, failed: Sequence[Any], args: str) -> str:
+        if cfg is None:
+            return "Flake verdicts are not switched on for this repository."
+        if self.history is None:
+            return "The service keeps no history here, so it has nothing to judge a job by."
+        wanted = commands_mod.jobs_matching((j.name for j in failed), args)
+        if not wanted:
+            return commands_mod.no_failed_job(args)
+        self.history.load(repo)
+        now = self._now()
+        last = {j.name: j for j in failed}  # the newest attempt of each job
+        verdicts = [
+            judge(self.history.index, name=n, step=last[n].failed_step, pr=plan.number, attempt=last[n].attempt,
+                  now=now, window_days=cfg.window_days, infra_steps=cfg.infra_steps, min_runs=cfg.min_runs,
+                  other_prs=cfg.other_prs, broken_prs=cfg.broken_prs)
+            for n in wanted
+        ]  # fmt: skip
+        return section(verdicts).strip()
+
+    def _retest_text(self, repo: str, plan: Any, client: Any, failed: Sequence[Any], args: str) -> str:
+        if self.config.is_dry(repo):
+            return commands_mod.retest_refused("Autopilot only watches this repository, it does not run jobs here")
+        if plan.draft or not plan.head_sha:
+            return commands_mod.retest_refused("the pull request is a draft")
+        mine = {
+            j.name: j for j in failed if j.run_id == plan.ci.run_id
+        }  # the jobs of the CI run, not of the E2E suites
+        wanted = commands_mod.jobs_matching(mine, args)
+        if not wanted:
+            return commands_mod.no_failed_job(args)
+        with self._lock:
+            used = self._retests.get((repo, plan.head_sha), 0)
+            if used >= commands_mod.RETESTS_PER_COMMIT:
+                return commands_mod.retest_refused(
+                    f"this commit was run again {used} times already: push a change, or ask a person"
+                )
+            self._retests[(repo, plan.head_sha)] = used + 1
+            while len(self._retests) > LOOKUPS_KEPT:
+                self._retests.pop(next(iter(self._retests)))
+        writer = Allowed(client)
+        started: list[str] = []
+        refused: list[tuple[str, str]] = []
+        for name in wanted[: commands_mod.JOBS_PER_RETEST]:
+            answer = writer.request("POST", f"/repos/{check_repo(repo)}/actions/jobs/{mine[name].id}/rerun")
+            if answer.status in (200, 201):
+                started.append(name)
+            else:
+                refused.append((name, f"GitHub answered {answer.status} (the run may still be going)"))
+        for name in wanted[commands_mod.JOBS_PER_RETEST :]:
+            refused.append((name, "more than the limit for one command"))
+        return commands_mod.retest(started, refused, commands_mod.RETESTS_PER_COMMIT - used - 1)
 
     def _capacity_failure(self, what: str, error: str) -> None:
         if error != self._capacity_failed.get(what):
@@ -490,6 +658,11 @@ class Service:
         # with six jobs sends about twenty such events.
         if self._not_worth_a_look(event, payload):
             self._say("ignored", event=event, action=payload.get("action"), delivery=delivery)
+            return 202
+        command_key = self._command_key(event, payload)
+        if command_key is not None:
+            self._mark(command_key, delay=0)
+            self._say("queued", event=event, action="command", delivery=delivery, repo=command_key[1])
             return 202
         target = target_of(event, payload, self.config.app.login)
         if target is None or target.repo not in self.config.repos:
@@ -636,6 +809,9 @@ class Service:
             return
         if kind == "entry":
             self._entry(repo, str(which))
+            return
+        if kind == "cmd":
+            self._command(repo, int(which))
             return
         settings = self.config.repos[repo]
         client = OneLook(self._clients.client_for(repo))
@@ -1049,6 +1225,12 @@ def handler_for(service: Service) -> type[BaseHTTPRequestHandler]:
             self._answer(status)
 
     return Handler
+
+
+def _issue_number(comment: Mapping[str, Any]) -> int | None:
+    """The number of the pull request a comment is on, from the address of its issue."""
+    tail = str(comment.get("issue_url") or "").rsplit("/", 1)[-1]
+    return int(tail) if tail.isdigit() else None
 
 
 def resident_bytes(status: Path = Path("/proc/self/status")) -> int:

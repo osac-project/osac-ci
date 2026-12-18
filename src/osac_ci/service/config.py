@@ -68,6 +68,10 @@ class Repo(_Strict):
     # Whether the service only says what it would do in this repository (it writes nothing there). Absent: the service's
     # own `dry_run`, so one service can act on one repository and only watch another.
     dry_run: bool | None = None
+    # Answer ``@ci-autopilot <command>`` in the comments of pull requests of this repository (see commands.py). It is
+    # its own switch, not ``dry_run``: an answer is a comment, which a repository that is only watched has not had
+    # before. ``retest`` re-runs jobs, so it is refused where the service is ``dry_run``.
+    commands: bool = False
 
     @field_validator("policy")
     @classmethod

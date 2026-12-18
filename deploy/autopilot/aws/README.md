@@ -34,6 +34,16 @@ aws cloudformation deploy --region $REGION --stack-name autopilot --template-fil
 The configuration file names the secrets as `/tmp/autopilot/app-key.pem` and `/tmp/autopilot/webhook-secret`; put the
 history under `/tmp/history` (it is lost when the task is replaced until it has a shared store).
 
+**Commands in comments** (optional, per repository: `commands: true`): an organization member writes `@ci-autopilot
+<command>` at the start of a line of a comment on a pull request and the service answers in a comment. `help` lists them;
+`status` (or `why`) is the gate of the pull request now; `flake [job]` judges the failed jobs from the history of the same
+job on other pull requests; `retest [job]` runs the failed jobs of the CI run again (twice for each commit, never in a
+repository that is `dry_run`, never the E2E suites). `@autopilot` is not the handle: it is another person's account on
+GitHub. Only `OWNER` and `MEMBER` are answered; a stranger, a bot and the service's own comments get nothing. The comment is
+read again from GitHub when the command is carried out, nothing in it is run, each comment is answered once (also after a
+restart) and a pull request gets at most six answers in ten minutes. The log has `command` and `command-ignored`;
+`autopilot_commands_total{command,result}` counts them. It needs the `issues: write` and `actions: write` the app has.
+
 **Tokens limited to what the service uses** (optional, recommended): by default a token of the service carries
 everything the app holds on every repository it is installed on, and only the allowlist of the writer limits what the
 service does with it. `app.token_permissions` (a map of permission to `read` or `write`; a write is only accepted for

@@ -150,7 +150,7 @@ class History:
 
     def _remember(self, record: Mapping[str, Any]) -> None:
         with self._lock:
-            if record.get("kind") in ("job", "merge", "request", "pr-event", "queue-failure"):
+            if record.get("kind") in ("job", "merge", "request", "pr-event", "queue-failure", "command"):
                 self._keys[str(record.get("key"))] = None
                 if record.get("kind") == "job":
                     self._index(record)
