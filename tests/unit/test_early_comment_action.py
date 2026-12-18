@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -217,3 +218,64 @@ def test_the_decision_deletes_the_finished_run_of_the_early_comment_like_the_rel
         "github.event.workflow_run.conclusion == 'success') || "
         "github.event.workflow_run.name == inputs.comment-workflow-name)"
     ), "a relay run is deleted only when it succeeded; an early comment run whatever its result"
+
+
+SHIM = """#!/bin/bash
+echo "$*" >> "$LOG"
+if [[ "$*" == *"/jobs"* ]]; then
+  [[ -n "$JOBS" ]] || exit 1
+  filter=""; take=0
+  for a in "$@"; do if [[ $take == 1 ]]; then filter="$a"; take=0; fi; [[ "$a" == "--jq" ]] && take=1; done
+  jq -r "$filter" <<<"$JOBS"
+fi
+"""
+
+
+def run_clean_relay(tmp_path: Path, run_name: str, jobs: str) -> list[str]:
+    """Run the step of ``clean-relay`` with a `gh` that records what it is asked and answers the jobs listing from
+    ``jobs`` (empty: the listing fails). Returns the requests that were made."""
+    step = load(DECIDE)["jobs"]["clean-relay"]["steps"][0]
+    assert step["env"]["RUN_NAME"] == "${{ github.event.workflow_run.name }}"
+    assert step["env"]["COMMENT_NAME"] == "${{ inputs.comment-workflow-name }}"
+    shim = tmp_path / "gh"
+    shim.write_text(SHIM)
+    shim.chmod(0o755)
+    log = tmp_path / "log"
+    log.write_text("")
+    env = {
+        **os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "LOG": str(log), "JOBS": jobs,
+        "REPO": "o/r", "RUN_ID": "77", "RUN_NAME": run_name, "COMMENT_NAME": "E2E comment", "GH_TOKEN": "x",
+    }  # fmt: skip
+    done = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    return log.read_text().splitlines()
+
+
+def jobs_of(conflict: str | None) -> str:
+    names = [{"name": "comment / Post the E2E comment", "conclusion": "skipped"}]
+    if conflict is not None:
+        names.append({"name": "comment / Queue conflict check", "conclusion": conflict})
+    return json.dumps({"jobs": names})
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="the step uses jq through gh")
+def test_a_run_of_the_comment_workflow_that_holds_a_queue_conflict_report_is_kept(tmp_path: Path) -> None:
+    for conclusion in ("success", "failure"):
+        made = run_clean_relay(tmp_path, "E2E comment", jobs_of(conclusion))
+        assert made == ["api repos/o/r/actions/runs/77/jobs --jq " + made[0].split("--jq ", 1)[1]], made
+        assert not any("DELETE" in line for line in made), "the report is in its job summary: the run stays"
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="the step uses jq through gh")
+def test_every_other_run_of_the_comment_workflow_and_the_relay_are_deleted_as_before(tmp_path: Path) -> None:
+    skipped = run_clean_relay(tmp_path, "E2E comment", jobs_of("skipped"))
+    assert skipped[-1] == "api -X DELETE repos/o/r/actions/runs/77", "the queue job was skipped: no report"
+    other = json.dumps({"jobs": [{"name": "comment / Post the E2E comment", "conclusion": "success"}]})
+    ran_other = run_clean_relay(tmp_path, "E2E comment", other)
+    assert ran_other[-1] == "api -X DELETE repos/o/r/actions/runs/77", "another job that ran is no report"
+    none = run_clean_relay(tmp_path, "E2E comment", jobs_of(None))
+    assert none[-1] == "api -X DELETE repos/o/r/actions/runs/77"
+    unreadable = run_clean_relay(tmp_path, "E2E comment", "")
+    assert unreadable[-1] == "api -X DELETE repos/o/r/actions/runs/77", "jobs that cannot be listed: deleted, as it was"
+    relay = run_clean_relay(tmp_path, "E2E review relay", jobs_of("success"))
+    assert relay == ["api -X DELETE repos/o/r/actions/runs/77"], "the relay run is not looked into"

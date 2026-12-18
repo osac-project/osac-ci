@@ -525,6 +525,7 @@ jobs:
   # so delete it (a deleted run takes its check rows with it). Only a relay that succeeded: a failed one stays, to be
   # looked at. The early comment run (e2e-pr-comment.yml) is deleted whatever its result: its row is a red line on the
   # pull request that no one can act on, and the decision's own early job posts the comment a few seconds later anyway.
+  # Except a run that holds a queue conflict report (see the step).
   # A separate job, not a step of `decide`: the concurrency group of `decide` cancels a waiting run, and a cancelled run
   # would leave its relay row behind.
   clean-relay:
@@ -544,7 +545,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          COMMENT_NAME: ${{ inputs.comment-workflow-name }}
         run: |
+          # A run of the comment workflow that looked at the merge queue (its `Queue conflict check` job ran: it was not
+          # skipped) holds a report in its job summary, and deleting the run would delete the report. It stays; every
+          # other run of the comment workflow, and the relay, is deleted as before. If the jobs cannot be listed the run
+          # is deleted, as it always was.
+          if [[ "${RUN_NAME}" == "${COMMENT_NAME}" ]]; then
+            held=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
+              --jq '[.jobs[] | select((.name | endswith("Queue conflict check")) and .conclusion != "skipped")] | length') \
+              || held=0
+            if [[ "${held}" != "0" ]]; then
+              echo "Keeping run ${RUN_ID}: its job summary holds a queue conflict report"
+              exit 0
+            fi
+          fi
           gh api -X DELETE "repos/${REPO}/actions/runs/${RUN_ID}" \
             || echo "::warning::Could not delete the finished run ${RUN_ID}"
 
