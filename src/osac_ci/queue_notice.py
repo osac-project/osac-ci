@@ -28,6 +28,7 @@ class Notice:
     sha: str  # the head commit that was taken out of the queue
     with_prs: tuple[int, ...]  # the pull requests ahead of it that it conflicts with
     url: str = ""  # where the comment is
+    at: str = ""  # when it was posted (always before the removal it explains)
 
 
 def marker(sha: str) -> str:
@@ -51,6 +52,7 @@ def comment_text(
     files: Sequence[str],
     base: str,
     auto_merge_off: bool,
+    total_files: int = 0,
 ) -> str:
     """The new comment: who is told, what conflicts with what, and what to do. ``shared`` is the files each pull request
     ahead also changed among the conflicting ``files``."""
@@ -69,8 +71,8 @@ def comment_text(
         for name in files[:FILES_SHOWN]:
             others = [n for n in with_prs if name in shared.get(n, ())]
             lines.append(f"- `{_file(name)}`" + (f" (also changed by {_refs(others)})" if others else ""))
-        if len(files) > FILES_SHOWN:
-            lines.append(f"- and {len(files) - FILES_SHOWN} more")
+        if max(total_files, len(files)) > FILES_SHOWN:
+            lines.append(f"- and {max(total_files, len(files)) - FILES_SHOWN} more")
         lines.append("")
     lines.append(
         f"To fix it: wait for {ahead} to merge (or be taken out), rebase on `{base}`, resolve the conflict and push. "
@@ -79,7 +81,8 @@ def comment_text(
             " Auto-merge was turned off so that it does not go straight back in; it turns on again by itself once "
             "the new commit is approved."
             if auto_merge_off
-            else ""
+            else " Auto-merge is still on and could not be turned off: it may put the pull request back in the queue, "
+            "so turn it off until the conflict is fixed."
         )
     )
     return "\n".join(lines)
@@ -98,7 +101,7 @@ def read_notice(comments: Iterable[Mapping[str, object]], sha: str, bot: str) ->
             continue
         numbers = _WITH.search(body)
         with_prs = tuple(int(n) for n in re.findall(r"[0-9]+", numbers["numbers"])) if numbers else ()
-        found = Notice(sha, with_prs, str(comment.get("html_url") or ""))
+        found = Notice(sha, with_prs, str(comment.get("html_url") or ""), str(comment.get("created_at") or ""))
     return found
 
 

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from osac_ci.e2e_start import (
     CHECK_APP,
@@ -208,6 +208,9 @@ class QueueView:
     detail: str = ""
     by_person: bool = False
     url: str = ""  # where to read what failed (the run of the entry), when it is known
+    # Who removed it and when, for the removal the row is about: not part of what a row says, so not compared.
+    at: str = field(default="", compare=False)
+    by: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -937,14 +940,17 @@ def queue_view(client: GitHubClient, repo: str, number: int) -> QueueView | None
     sha = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
     actor = last.get("actor")
     login = str(actor.get("login") or "") if isinstance(actor, Mapping) else ""
+    when = str(last.get("createdAt") or "")
     if reason == "failed_checks" and COMMIT_SHA.fullmatch(sha):
         what, link = _failed_on_entry(client, repo, sha)
-        return QueueView("removed", f"{words}: {what}" if what else words, False, link)
+        return QueueView("removed", f"{words}: {what}" if what else words, False, link, when, login)
     if reason == "merge_conflict":
-        return QueueView("removed", f"{words}: it no longer merges cleanly into its base branch, update it", False)
+        return QueueView(
+            "removed", f"{words}: it no longer merges cleanly into its base branch, update it", False, "", when, login
+        )
     if by_person and login and not login.endswith("[bot]"):
-        return QueueView("removed", f"taken out by {login}", True)
-    return QueueView("removed", words, by_person)
+        return QueueView("removed", f"taken out by {login}", True, "", when, login)
+    return QueueView("removed", words, by_person, "", when, login)
 
 
 def _failed_on_entry(client: GitHubClient, repo: str, sha: str) -> tuple[str, str]:
@@ -1075,7 +1081,12 @@ def _with_conflict_notice(
     except GitHubError:
         return queue
     notice = read_notice(comments, sha, bot)
-    if notice is None:
+    if notice is None or queue.state != "removed":
+        return queue
+    # The notice explains the removal the app made after posting it. A later removal (a failed check, a person, the
+    # app again with a newer notice) is what the row is about: the same commit can be queued again without a push.
+    by_the_app = bool(queue.by) and queue.by.removesuffix("[bot]") == bot.removesuffix("[bot]")
+    if not by_the_app or not queue.at or not notice.at or queue.at < notice.at:
         return queue
     return QueueView("removed", row_text(notice, _base_of(pr)), False, notice.url)
 
