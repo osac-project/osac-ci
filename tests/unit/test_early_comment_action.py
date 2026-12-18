@@ -275,7 +275,12 @@ def test_every_other_run_of_the_comment_workflow_and_the_relay_are_deleted_as_be
     assert ran_other[-1] == "api -X DELETE repos/o/r/actions/runs/77", "another job that ran is no report"
     none = run_clean_relay(tmp_path, "E2E comment", jobs_of(None))
     assert none[-1] == "api -X DELETE repos/o/r/actions/runs/77"
-    unreadable = run_clean_relay(tmp_path, "E2E comment", "")
-    assert unreadable[-1] == "api -X DELETE repos/o/r/actions/runs/77", "jobs that cannot be listed: deleted, as it was"
     relay = run_clean_relay(tmp_path, "E2E review relay", jobs_of("success"))
     assert relay == ["api -X DELETE repos/o/r/actions/runs/77"], "the relay run is not looked into"
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="the step uses jq through gh")
+def test_a_run_whose_jobs_cannot_be_read_is_kept_not_deleted(tmp_path: Path) -> None:
+    made = run_clean_relay(tmp_path, "E2E comment", "")
+    assert len(made) == 1 and made[0].startswith("api repos/o/r/actions/runs/77/jobs")
+    assert not any("DELETE" in line for line in made), "deleted only after the jobs were read and none is a report"
