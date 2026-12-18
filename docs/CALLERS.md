@@ -183,8 +183,10 @@ merge into the base branch alone is GitHub's to report, and an entry ahead that 
   `Merge queue` row of the status block says the same (it is read back from that comment, which names the head commit it is
   about, so a push puts the row back to what GitHub says). The comment is posted first and taken back if the removal fails.
   After the author pushes and the new commit is approved, auto-merge turns on again by itself.
-* No change to the caller's permissions: the job uses the app token only. The app needs merge queues write (it takes the
-  pull request out), pull requests write (auto-merge off, the comment), contents read, issues write, checks read and members read.
+* No change to the caller's permissions: the job uses the app token only. The app needs merge queues write and contents write (together they let it take
+  the pull request out of the queue: tried on the rehearsal, GitHub refused the removal with either one missing), pull requests
+  write (auto-merge off, the comment), issues write, checks read and members read. All are held by the app already; the job
+  asks the token for exactly these, and runs no code of the pull request.
 
 A comment cannot be moved, and CodeRabbit posts about nine seconds after a pull request opens. The decision's own early
 job starts only when CI is requested (about seven seconds in) and then needs a few more, so this workflow, which starts
