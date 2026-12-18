@@ -20,6 +20,7 @@ import base64
 import os
 import re
 import subprocess
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -351,6 +352,6 @@ def run(
 
 def _base_tip(client: GitHubClient, repo: str, branch: str) -> str:
     """The commit the base branch is at now."""
-    ref = get(client, f"/repos/{repo}/git/ref/heads/{branch}")
+    ref = get(client, f"/repos/{repo}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}")
     obj = ref.get("object") if isinstance(ref, Mapping) else None
     return str(obj.get("sha") or "") if isinstance(obj, Mapping) else ""

@@ -196,6 +196,8 @@ class Gh:
         self.ahead_after: list[tuple[int, str]] | None = None  # the entries ahead at the second read
         self.base_after: str | None = None  # the tip of the base branch at the second read
         self.base_reads = 0
+        self.base_name = "main"
+        self.ref_paths: list[str] = []
 
     def queue(self) -> dict[str, Any]:
         self.reads += 1
@@ -206,7 +208,7 @@ class Gh:
         nodes += [{"position": len(nodes) + 1, "pullRequest": {"number": 7, "headRefOid": head}}]
         nodes += [{"position": len(nodes) + 1, "pullRequest": {"number": 99, "headRefOid": "9" * 40}}]
         entry = {"position": len(ahead) + 1, "mergeQueue": {"entries": {"nodes": nodes}}} if self.queued else None
-        pull = {"id": "PR_node", "state": "OPEN", "baseRefName": "main", "headRefOid": head,
+        pull = {"id": "PR_node", "state": "OPEN", "baseRefName": self.base_name, "headRefOid": head,
                 "author": {"login": "dev"}, "autoMergeRequest": {"enabledAt": "t"},
                 "mergeQueueEntry": entry}  # fmt: skip
         return {"data": {"repository": {"pullRequest": pull}}}
@@ -221,7 +223,8 @@ class Gh:
                     200 if not self.refused else 403, {"errors": [{}]} if self.refused else {"data": {}}, {}
                 )
             return Response(200, self.queue(), {})
-        if method == "GET" and path.endswith("/git/ref/heads/main"):
+        if method == "GET" and "/git/ref/heads/" in path:
+            self.ref_paths.append(path)
             self.base_reads += 1
             tip = self.base if self.base_after is None or self.base_reads == 1 else self.base_after
             return Response(200, {"object": {"sha": tip}}, {})
@@ -549,24 +552,45 @@ def test_a_queue_that_changed_while_the_merge_was_calculated_is_not_acted_on(rep
     assert go(still, repo).state == "removed", "nothing changed: it is acted on"
 
 
-class Silent:
-    """A git whose merge says it conflicts (exit status 1) but names no file, as a directory rename can."""
+class Scripted:
+    """A git that answers each merge from a table: ``failed`` is the set of (ours, theirs) that conflict by exit status
+    alone (no file named, as a directory rename can); everything else merges."""
+
+    def __init__(self, failed: set[tuple[str, str]]) -> None:
+        self.failed, self.merges, self.squashes = failed, [], []  # type: ignore[var-annotated]
 
     def merge_tree(self, ours: str, theirs: str) -> qc.Merged:
-        return qc.Merged(f"t:{theirs}", (), failed=ours == "base+t1" and theirs == "mine")
+        self.merges.append((ours, theirs))
+        return qc.Merged(f"t:{theirs}", (), failed=(ours, theirs) in self.failed)
 
     def squash(self, parent: str, tree: str) -> str:
+        self.squashes.append((parent, tree))
         return f"{parent}+{tree.removeprefix('t:')}"
 
     def changed(self, base: str, head: str) -> frozenset[str]:
         return frozenset()
 
 
-def test_a_conflict_that_names_no_file_is_still_a_conflict() -> None:
-    found = qc.find_conflict(Silent(), "base", [(1, "t1")], "mine")  # type: ignore[arg-type]
+def test_a_conflict_that_names_no_file_is_still_a_conflict_and_still_names_the_entry() -> None:
+    git = Scripted({("base+t1", "mine")})
+    found = qc.find_conflict(git, "base", [(1, "t1")], "mine")  # type: ignore[arg-type]
     assert found is not None and found.files == () and found.with_prs == (1,)
-    ahead_silent = qc.find_conflict(Silent(), "base", [(1, "mine")], "t9")  # type: ignore[arg-type]
-    assert ahead_silent is None or ahead_silent.with_prs == ()
+    assert found.shared == {1: ()}, "the entry that conflicts with it by itself, though no file is named"
+
+
+def test_an_entry_ahead_that_conflicts_by_status_alone_is_skipped_not_applied() -> None:
+    git = Scripted({("base", "t1")})
+    assert qc.find_conflict(git, "base", [(1, "t1")], "mine") is None  # type: ignore[arg-type]
+    assert git.squashes == [], "the entry that does not merge was not applied"
+    assert git.merges == [("base", "t1"), ("base", "mine")]
+
+
+def test_an_entry_that_merges_after_the_one_before_but_not_with_the_base_alone_is_not_blamed() -> None:
+    """t2 merges on top of t1 but conflicts with the base by status only: it is applied, but not named as the cause."""
+    git = Scripted({("base+t1+t2", "mine"), ("base+t1", "mine"), ("base", "t2")})
+    found = qc.find_conflict(git, "base", [(1, "t1"), (2, "t2")], "mine")  # type: ignore[arg-type]
+    assert found is not None and found.with_prs == (1,) and found.shared == {1: ()}
+    assert ("base+t2", "mine") not in git.merges, "the entry that conflicts with the base alone is skipped"
 
 
 def test_git_says_conflict_by_its_exit_status_and_counts_every_file(repo: Repo) -> None:
@@ -620,3 +644,21 @@ def test_a_removal_after_the_notice_by_someone_else_or_before_it_is_not_explaine
     as_bot = manual_run.QueueView("removed", "x", True, at="2026-12-18T01:18:10Z", by="osac-ci[bot]")
     assert row_for(notice, queue=as_bot).detail.startswith("it conflicts with #5"), "the login with or without [bot]"
     assert row_for(notice, queue=manual_run.QueueView("queued", "position 1")).state == "queued", "back in the queue"
+
+
+def test_the_name_of_the_base_branch_is_encoded_but_its_slashes_are_kept(repo: Repo) -> None:
+    made = conflicting(repo)
+    for name, wanted in (("release/0.5", "release/0.5"), ("odd #name?", "odd%20%23name%3F")):
+        gh = Gh(made.base, made.ahead, made.head)
+        gh.base_name = name
+        go(gh, repo)
+        assert gh.ref_paths and all(path == f"/repos/o/r/git/ref/heads/{wanted}" for path in gh.ref_paths), gh.ref_paths
+
+
+def test_the_comments_are_read_only_for_a_removal() -> None:
+    class Never:
+        def request(self, *_a: Any, **_k: Any) -> Response:
+            raise AssertionError("no comment is read for a pull request that is not removed")
+
+    for queue in (manual_run.QueueView("none"), manual_run.QueueView("queued", "position 1")):
+        assert manual_run._with_conflict_notice(Never(), "o/r", 7, pull(), queue, BOT) == queue  # type: ignore[arg-type]  # noqa: SLF001
