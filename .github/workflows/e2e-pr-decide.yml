@@ -550,12 +550,15 @@ jobs:
         run: |
           # A run of the comment workflow that looked at the merge queue (its `Queue conflict check` job ran: it was not
           # skipped) holds a report in its job summary, and deleting the run would delete the report. It stays; every
-          # other run of the comment workflow, and the relay, is deleted as before. If the jobs cannot be listed the run
-          # is deleted, as it always was.
+          # other run of the comment workflow, and the relay, is deleted as before. A run is deleted only after its jobs
+          # were read and none of them is a report: if they cannot be listed the run stays (one more row on the pull
+          # request is better than a lost report).
           if [[ "${RUN_NAME}" == "${COMMENT_NAME}" ]]; then
-            held=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
-              --jq '[.jobs[] | select((.name | endswith("Queue conflict check")) and .conclusion != "skipped")] | length') \
-              || held=0
+            if ! held=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
+              --jq '[.jobs[] | select((.name | endswith("Queue conflict check")) and .conclusion != "skipped")] | length'); then
+              echo "::warning::Could not read the jobs of run ${RUN_ID}: keeping it"
+              exit 0
+            fi
             if [[ "${held}" != "0" ]]; then
               echo "Keeping run ${RUN_ID}: its job summary holds a queue conflict report"
               exit 0
