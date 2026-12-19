@@ -692,12 +692,17 @@ class ContentsApi:
     def __init__(self, files: dict[str, str]) -> None:
         self.files = files
         self.read: list[str] = []
+        self.tip = "a" * 40
+        self.tip_reads = 0
 
     def request(self, method: str, path: str, *, params: Mapping[str, str] | None = None, body: Any = None) -> Response:
         if path == "/repos/o/r":
             return Response(200, {"default_branch": "trunk"}, {})
+        if path == "/repos/o/r/branches/trunk":
+            self.tip_reads += 1
+            return Response(200, {"commit": {"sha": self.tip}}, {})
         name = path.removeprefix("/repos/o/r/contents/")
-        assert (params or {}).get("ref") == "trunk", "read from the default branch"
+        assert (params or {}).get("ref") == self.tip, "read from the commit the default branch was at"
         self.read.append(name)
         if name not in self.files:
             return Response(404, {}, {})
@@ -710,6 +715,7 @@ def test_the_policy_and_its_filters_are_read_from_the_default_branch() -> None:
     policy = reconcile.read_policy(api, "o/r", ".github/e2e-policy.yml")  # type: ignore[arg-type]
     assert policy.path_filters.filters == {"code": ("src/**",)}
     assert api.read == [".github/e2e-policy.yml", ".github/filters/ci-filters.yml"]
+    assert api.tip_reads == 1, "the branch is resolved to a commit once, and both files are read at it"
     outside = ContentsApi({".github/e2e-policy.yml": POLICY.replace("filters/ci-filters.yml", "../../etc/x.yml")})
     with pytest.raises(GitHubError, match="outside"):
         reconcile.read_policy(outside, "o/r", ".github/e2e-policy.yml")  # type: ignore[arg-type]
@@ -867,6 +873,8 @@ class Api:
             return Response(200, {"default_branch": "trunk"}, {})
         if method == "GET" and path == "/repos/o/r/pulls/7":
             return Response(200, getattr(self, "pull", {"title": "OSAC-1: x", "labels": []}), {})
+        if method == "GET" and path == f"/repos/o/r/commits/{SHA}/pulls":
+            return Response(200, getattr(self, "sharing", []), {})
         if method == "GET" and path == "/repos/o/r/commits":
             assert (params or {}).get("sha") == "trunk"
             tips = [{"sha": MAIN}, *({"sha": sha} for sha in self.older_tips)]
@@ -894,6 +902,9 @@ class Api:
         if method == "GET" and path == f"/repos/o/r/commits/{SHA}/check-runs":
             assert (params or {}).get("app_id") == "123"
             return Response(200, {"check_runs": self.own}, {})
+        if method == "POST" and path == "/repos/o/r/check-runs" and getattr(self, "check_failures", 0) > 0:
+            self.check_failures -= 1  # type: ignore[attr-defined]
+            return Response(502, {}, {})
         if method == "POST" and path == "/repos/o/r/check-runs":
             self.own.append({**body, "id": 100 + len(self.own), "output": body["output"]})
             return Response(201, {}, {})
@@ -2002,3 +2013,143 @@ def test_the_app_section_names_permissions_the_service_may_write_and_nothing_tha
         parse_config(base % "token_permissions: {Contents: read}")
     with pytest.raises(ConfigError):
         parse_config(base % "token_permissions: {contents: admin}")
+
+
+# --- the reconciler: evidence, fallbacks, one commit, one dispatch, one verdict ---------------------------------
+
+
+def test_a_run_whose_jobs_cannot_be_read_by_either_way_is_not_a_pass() -> None:
+    """The jobs answer 502 and no check of the commit names the run: an empty list would read as nothing failing and
+    nothing running, which is a pass."""
+    api = BusyShakyCommit([], {})
+    api.checks = [check_of_run(77, "unit")]  # a check of another run only
+    with pytest.raises(GitHubError, match="cannot be read"):
+        reconcile.run_jobs(api, "o/r", SHA, 55)  # type: ignore[arg-type]
+    api.checks = [check_of_run(55, "unit")]
+    assert [c["name"] for c in reconcile.run_jobs(api, "o/r", SHA, 55) or []] == ["unit"]  # type: ignore[arg-type]
+
+
+def test_a_look_fails_when_the_ci_run_has_no_readable_job_and_never_passes_on_it() -> None:
+    api = BusyShakyCommit([{"id": 55, "event": "pull_request", "status": "completed", "head_sha": SHA}], {})
+    api.checks = []
+    with pytest.raises(GitHubError):
+        reconcile.ci_state(api, "o/r", SHA, "ci.yml")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "state"),
+    [("success", "passed"), ("neutral", "failed"), ("action_required", "failed"), ("failure", "failed")],
+)
+def test_a_suite_passes_the_sum_only_with_the_conclusion_success(conclusion: str, state: str) -> None:
+    run = reconcile.E2eRun(1, "completed", "success", "", {"alpha": ("completed", conclusion, "")})
+    assert reconcile.run_state(run, ("alpha",))[0] == state
+
+
+def test_a_queued_suite_is_pending_and_a_skipped_required_suite_is_not_a_pass() -> None:
+    queued = reconcile.E2eRun(1, "in_progress", "", "", {"alpha": ("queued", "", "")})
+    assert reconcile.run_state(queued, ("alpha",))[0] == "running"
+    skipped = reconcile.E2eRun(
+        1, "completed", "success", "", {"beta": ("completed", "success", ""), "alpha": ("completed", "skipped", "")}
+    )
+    assert reconcile.run_state(skipped, ("alpha", "beta"))[0] == "failed"
+
+
+def test_the_stand_in_for_the_list_of_runs_also_prefers_the_run_that_covers_the_required_suites() -> None:
+    """The list is behind, so both dispatches are found through the checks of the default branch's head: a newer one
+    with fewer suites must not replace the older one that ran them all."""
+    api = BusyMain()
+    title = f"Autopilot E2E · #7 · {SHA}"
+    dispatch = {"event": "workflow_dispatch", "path": ".github/workflows/e2e.yml", "display_title": title,
+                "status": "completed", "conclusion": "success", "html_url": "https://r"}  # fmt: skip
+    api.main_checks = [check("alpha", 91), check("alpha", 90), check("beta", 90)]
+    api.run_by_id = {90: {"id": 90, **dispatch}, 91: {"id": 91, **dispatch}}
+    full = reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml", ("alpha", "beta"))  # type: ignore[arg-type]
+    assert full is not None and full.id == 90 and set(full.jobs) == {"alpha", "beta"}
+    partial = reconcile.e2e_run(api, "o/r", 7, SHA, "e2e.yml", ("alpha", "beta", "gamma"))  # type: ignore[arg-type]
+    assert partial is not None and partial.id == 91, "none covers it: the newest"
+
+
+def test_the_policy_is_refused_when_the_tip_of_the_branch_cannot_be_read() -> None:
+    api = ContentsApi({".github/e2e-policy.yml": POLICY, ".github/filters/ci-filters.yml": "code: ['src/**']\n"})
+    api.tip = "not-a-commit"
+    with pytest.raises(GitHubError, match="tip of trunk"):
+        reconcile.read_policy(api, "o/r", ".github/e2e-policy.yml")  # type: ignore[arg-type]
+
+
+def test_a_dispatch_that_github_accepted_is_not_repeated_when_its_check_cannot_be_written(policy: Any) -> None:
+    api = Api()
+    first = look(api, policy)
+    assert first.start == ("alpha", "beta")
+    api.check_failures = 99  # type: ignore[attr-defined]
+    with pytest.raises(GitHubError):
+        reconcile.apply(api, first, Repo(), "123", "trunk")  # type: ignore[arg-type]
+    started = [c for c in api.calls if c.endswith("/dispatches")]
+    assert len(started) == 1
+    api.check_failures = 0  # type: ignore[attr-defined]
+    second = look(api, policy, now=1100.0)  # the run is not in the list yet and the marker was never written
+    assert second.start == (), "the run is on its way: not started again"
+    assert checks_of(second)["E2E"][:2] == ("in_progress", "")
+    assert second.e2e == "running" and "starting" in second.e2e_why
+    marker = next(c.external_id for c in second.checks if c.name == "E2E")
+    assert marker == "started:1000", "the marker keeps the time of the dispatch, and is written again"
+
+
+def test_the_marker_of_a_started_run_is_written_again_when_the_first_try_fails(
+    policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reconcile, "DISPATCH_WRITE_PAUSE", 0.0)
+    api = Api()
+    plan = look(api, policy)
+    api.check_failures = 1  # type: ignore[attr-defined]
+    reconcile.apply(api, plan, Repo(), "123", "trunk")  # type: ignore[arg-type]
+    assert [e["external_id"] for e in api.own if e["name"] == "E2E"] == ["started:1000"]
+    assert len([c for c in api.calls if c.endswith("/dispatches")]) == 1
+
+
+def test_a_definite_refusal_of_the_dispatch_still_allows_the_next_look_to_start_it(policy: Any) -> None:
+    api = Api()
+    api.dispatch_status = 422
+    with pytest.raises(GitHubError):
+        reconcile.apply(api, look(api, policy), Repo(), "123", "trunk")  # type: ignore[arg-type]
+    api.dispatch_status = 204
+    assert look(api, policy, now=1010.0).start == ("alpha", "beta"), "nothing was started, nothing is remembered"
+
+
+def _jira_api(own_title: str, other: dict[str, Any] | None) -> Api:
+    api = Api()
+    api.pull = {"title": own_title, "labels": [], "base": {"ref": "main"}}  # type: ignore[attr-defined]
+    api.sharing = [other] if other else []  # type: ignore[attr-defined]
+    return api
+
+
+def test_two_pull_requests_of_one_commit_get_one_jira_verdict_the_worst_of_them() -> None:
+    from osac_ci.policy import parse_policy
+
+    with_jira = parse_policy(
+        "version: 1\nrepo: o/r\njira_reference: {mode: title}\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n'
+    )
+    other = {"number": 8, "state": "open", "title": "no key", "labels": [], "base": {"ref": "release-0.5"}}
+    plan = look(_jira_api("OSAC-7: fine", other), with_jira, action=Action.ALREADY_PASSED)
+    line = checks_of(plan)["Jira reference"]
+    assert line[:2] == ("completed", "failure") and "#8" in line[2] and "#7" not in line[2]
+    assert plan.gate == "failed", "one of the two titles has no key"
+    # the same commit seen from the other pull request: the same line
+    both_good = {**other, "title": "OSAC-8: fine"}
+    plan = look(_jira_api("OSAC-7: fine", both_good), with_jira, action=Action.ALREADY_PASSED)
+    assert checks_of(plan)["Jira reference"][:2] == ("completed", "success")
+
+
+def test_a_closed_pull_request_of_the_commit_and_the_pull_request_itself_do_not_change_the_verdict() -> None:
+    from osac_ci.policy import parse_policy
+
+    with_jira = parse_policy(
+        "version: 1\nrepo: o/r\njira_reference: {mode: title}\njobs:\n"
+        '  alpha: {kind: e2e, check: "E2E / Alpha", suite: alpha}\n'
+    )
+    closed = {"number": 9, "state": "closed", "title": "no key", "labels": [], "base": {"ref": "main"}}
+    itself = {"number": 7, "state": "open", "title": "OSAC-7: fine", "labels": [], "base": {"ref": "main"}}
+    api = _jira_api("OSAC-7: fine", None)
+    api.sharing = [closed, itself]  # type: ignore[attr-defined]
+    plan = look(api, with_jira, action=Action.ALREADY_PASSED)
+    assert checks_of(plan)["Jira reference"][:2] == ("completed", "success")

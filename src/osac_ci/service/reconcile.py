@@ -16,6 +16,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -163,16 +164,22 @@ def run_jobs(client: GitHubClient, repo: str, sha: str, run_id: int) -> list[Map
             return None
         if exc.status not in GITHUB_FAILING or not sha:
             raise
+        failing = exc.status
     checks = paginate(
         client, f"/repos/{repo}/commits/{sha}/check-runs", key="check_runs",
         params={"app_id": ACTIONS_APP_ID, "filter": "latest"},
     )  # fmt: skip
-    return [
+    named = [
         c
         for c in checks
         if (found := _RUN_OF_JOB.search(str(c.get("html_url") or c.get("details_url") or "")))
         and int(found["id"]) == int(run_id)
     ]
+    if not named:
+        # Neither way shows a job of the run. An empty list would read as a run with nothing failing and nothing
+        # running, which is a pass: no evidence is not a pass, so the look fails and is made again.
+        raise GitHubError(failing, f"the jobs of run {int(run_id)} cannot be read, and no check of the commit names it")
+    return named
 
 
 CHECKS_WINDOW = 3600  # how far back the check runs of a commit are read for a run the list of runs does not show yet
@@ -323,6 +330,27 @@ def jira_state(pull: Mapping[str, Any], rule: JiraReference) -> tuple[str, str]:
     return "failed", "No Jira reference: start the title with OSAC-1234: or NO-ISSUE:"
 
 
+_WORST_FIRST = ("failed", "pending", "passed")
+
+
+def jira_line(client: GitHubClient, repo: str, sha: str, number: int, rule: JiraReference) -> tuple[str, str]:
+    """The Jira line of the commit. A check run belongs to a commit, not to a pull request, and two open pull requests
+    can share a head commit (one branch against ``main`` and against ``release-0.5``): each judges its own title and
+    base, and whichever wrote last would decide what the other shows. So the line says the worst verdict of the open
+    pull requests of the commit, naming them, and both write the same."""
+    pull = get(client, f"/repos/{repo}/pulls/{number}")  # the title and the labels are not in the E2E decision's inputs
+    verdicts = {number: jira_state(pull if isinstance(pull, Mapping) else {}, rule)}
+    sharing = get(client, f"/repos/{repo}/commits/{sha}/pulls")
+    for other in sharing if isinstance(sharing, list) else []:
+        if isinstance(other, Mapping) and other.get("state") == "open" and isinstance(other.get("number"), int):
+            verdicts.setdefault(int(other["number"]), jira_state(other, rule))
+    if len(verdicts) == 1:
+        return verdicts[number]
+    state = min((v[0] for v in verdicts.values()), key=_WORST_FIRST.index)
+    why = "; ".join(f"#{n}: {text}" for n, (st, text) in sorted(verdicts.items()) if st == state)
+    return state, f"pull requests of this commit: {why}"
+
+
 def gate(ci: CiState, e2e: str, draft: bool, jira: str | None = None, jira_why: str = "") -> tuple[str, str]:
     """The one required check: failed as soon as anything failed, passed only when everything passed. ``jira`` is the
     state of the Jira reference line when the policy has one (None: the policy has none), ``jira_why`` what it says."""
@@ -374,25 +402,32 @@ COMMITS_LOOKED_AT = 3  # how many of the newest commits of the default branch ar
 _TIP = re.compile(r"[0-9a-f]{40}")
 
 
-def _run_from_checks(client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool]) -> E2eRun | None:
+def _run_from_checks(
+    client: GitHubClient, repo: str, workflow: str, named: Callable[[str], bool], required: Sequence[str] = ()
+) -> E2eRun | None:
     """A run the list of runs does not show yet (it can be minutes behind, also for a run just dispatched). A run of
     ``workflow_dispatch`` is on the default branch, so its jobs are check runs of GitHub Actions on the commit that was
     the head of that branch when it was dispatched, which are there at once: each names its run, and the run is read by
-    its id. A merge can have moved the head since, so the newest few commits are searched, the newest first."""
+    its id. A merge can have moved the head since, so the newest few commits are searched, the newest first. As in
+    ``find_run``, the newest run that covers the ``required`` suites wins over a newer one that does not."""
     repo = check_repo(repo)
     branch = str(get(client, f"/repos/{repo}").get("default_branch") or "main")
     tips = get(client, f"/repos/{repo}/commits", {"sha": branch, "per_page": str(COMMITS_LOOKED_AT)})
     shas = [str(c.get("sha") or "") for c in tips if isinstance(c, Mapping)] if isinstance(tips, list) else []
+    first: E2eRun | None = None
     for sha in [s for s in shas if _TIP.fullmatch(s)]:
-        found = _dispatched_on(client, repo, sha, workflow, named)
-        if found is not None:
-            return found
-    return None
+        for found in _dispatched_on(client, repo, sha, workflow, named):
+            if not required or covers(found, required):
+                return found
+            first = first or found
+    return first
 
 
 def _dispatched_on(
     client: GitHubClient, repo: str, sha: str, workflow: str, named: Callable[[str], bool]
-) -> E2eRun | None:
+) -> list[E2eRun]:
+    """The runs of ``workflow`` named by ``named`` whose jobs are check runs on ``sha``, newest first."""
+    runs: list[E2eRun] = []
     by_run: dict[int, list[Mapping[str, Any]]] = {}
     for check in recent_checks(client, repo, sha):
         found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))
@@ -412,9 +447,9 @@ def _dispatched_on(
             )
             for c in by_run[run_id]
         }
-        return E2eRun(run_id, str(run.get("status") or ""), str(run.get("conclusion") or ""),
-                      str(run.get("html_url") or ""), jobs, ended_jobs(by_run[run_id], run_id))  # fmt: skip
-    return None
+        runs.append(E2eRun(run_id, str(run.get("status") or ""), str(run.get("conclusion") or ""),
+                            str(run.get("html_url") or ""), jobs, ended_jobs(by_run[run_id], run_id)))  # fmt: skip
+    return runs
 
 
 def find_run(
@@ -436,7 +471,7 @@ def find_run(
         if isinstance(r, Mapping) and named(str(r.get("display_title") or ""))
     ]
     if not runs:
-        return _run_from_checks(client, repo, workflow, named)
+        return _run_from_checks(client, repo, workflow, named, required)
     newest_first = sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]
     first: E2eRun | None = None
     for run in newest_first:
@@ -473,6 +508,10 @@ def run_state(run: E2eRun, required: Sequence[str] = ()) -> tuple[str, str]:
         return "failed", f"failed: {', '.join(failed)}"
     if running := sorted(n for n, (status, _, _) in suites.items() if status != "completed"):
         return "running", f"running: {', '.join(running)}"
+    if unsuccessful := sorted(n for n, (_, conclusion, _) in suites.items() if conclusion != "success"):
+        # Completed and not a failure of GitHub's list (neutral, for one): the line shows it as failed, and only a
+        # suite that succeeded can pass the sum.
+        return "failed", f"did not succeed: {', '.join(unsuccessful)}"
     missing = sorted(name for name in required if name not in suites)
     if run.status != "completed":
         return "running", "starting" if not missing else f"waiting for {', '.join(missing)}"
@@ -580,6 +619,10 @@ def reconcile(
         )
         if started_at.isdigit() and now() - int(started_at) < START_WINDOW:
             e2e, e2e_why, marker = "running", "starting the E2E run", started.external_id if started else ""
+        elif (recent := _recent_dispatch(repo, number, sha, now())) is not None:
+            # GitHub accepted a dispatch a moment ago in this process, and its marker was not written (or is not
+            # readable yet): the run is on its way, and starting another would double it. The marker is written again.
+            e2e, e2e_why, marker = "running", "starting the E2E run", f"{STARTED}{int(recent)}"
         elif decision.starts:
             start = decision.suites
             marker = f"{STARTED}{int(now())}"
@@ -589,9 +632,7 @@ def reconcile(
     jira: str | None = None
     jira_why = ""
     if policy.jira_reference is not None:
-        # The title and the labels are not in the inputs of the E2E decision: one more read of the pull request.
-        pull = get(client, f"/repos/{repo}/pulls/{number}")
-        jira, jira_why = jira_state(pull if isinstance(pull, Mapping) else {}, policy.jira_reference)
+        jira, jira_why = jira_line(client, repo, sha, number, policy.jira_reference)
         jira_checks = (check_of(policy.jira_reference.check, jira, jira_why),)
     gate_state, gate_why = gate(ci, e2e, inputs.draft, jira, jira_why)
     rows = [(policy.jira_reference.check, jira, jira_why)] if policy.jira_reference is not None and jira else []
@@ -625,6 +666,29 @@ def stale_runs(client: GitHubClient, repo: str, number: int, sha: str, workflow:
     return tuple(sorted(found))
 
 
+DISPATCH_WRITE_ATTEMPTS = 3  # tries of the check that records a run that was started: the run cannot be taken back
+DISPATCH_WRITE_PAUSE = 1.0  # seconds between them
+_DISPATCHED: OrderedDict[tuple[str, int, str], float] = OrderedDict()  # (repo, pull request, commit) -> when started
+_DISPATCHED_KEPT = 512
+_DISPATCHED_LOCK = threading.Lock()
+
+
+def _note_dispatch(repo: str, number: int, sha: str, at: float) -> None:
+    """Remember in this process that GitHub accepted the dispatch of an E2E run, whatever happens to the checks that
+    say so: the list of runs is minutes behind and a check that failed to be written leaves no marker, so without
+    this the next look would start the run again."""
+    with _DISPATCHED_LOCK:
+        _DISPATCHED[(repo, number, sha)] = at
+        while len(_DISPATCHED) > _DISPATCHED_KEPT:
+            _DISPATCHED.popitem(last=False)
+
+
+def _recent_dispatch(repo: str, number: int, sha: str, moment: float) -> float | None:
+    with _DISPATCHED_LOCK:
+        at = _DISPATCHED.get((repo, number, sha))
+    return at if at is not None and moment - at < START_WINDOW else None
+
+
 def apply(client: GitHubClient, plan: Plan, settings: Repo, app_id: str, branch: str) -> tuple[str, ...]:
     """Write the plan: start the E2E run first (a check that says it started is written only once it did), then put
     every check run in its state. Returns what was done, for the log."""
@@ -634,10 +698,26 @@ def apply(client: GitHubClient, plan: Plan, settings: Repo, app_id: str, branch:
     if plan.start:
         inputs = {"number": str(plan.number), "sha": plan.head_sha, "suites": json.dumps(list(plan.start))}
         dispatch(client, plan.repo, settings.e2e_workflow, branch, inputs)
+        marker = next(
+            (c.external_id for c in plan.checks if c.name == E2E_SUM and c.external_id.startswith(STARTED)), ""
+        )
+        _note_dispatch(
+            plan.repo, plan.number, plan.head_sha,
+            float(marker.removeprefix(STARTED)) if marker.removeprefix(STARTED).isdigit() else time.time(),
+        )  # fmt: skip
         done.append(f"started the E2E run: {', '.join(plan.start)}")
     own = own_checks(client, plan.repo, plan.head_sha, app_id)
     for check in plan.checks:
-        how = put_check(client, plan.repo, plan.head_sha, check, own.get(check.name))
+        attempts = DISPATCH_WRITE_ATTEMPTS if plan.start and check.name == E2E_SUM else 1
+        how = ""
+        for attempt in range(1, attempts + 1):
+            try:
+                how = put_check(client, plan.repo, plan.head_sha, check, own.get(check.name))
+                break
+            except GitHubError:
+                if attempt == attempts:
+                    raise
+                time.sleep(DISPATCH_WRITE_PAUSE)
         if how != "kept":
             done.append(f"{how} {check.name}: {check.conclusion or check.status} ({check.title})")
     for run_id in plan.cancel:
@@ -662,7 +742,14 @@ def read_policy(client: GitHubClient, repo: str, path: str) -> Policy:
     policy). They are written to a private temporary directory only to reuse ``load_policy`` as it is."""
     repo = check_repo(repo)
     branch = str(get(client, f"/repos/{repo}").get("default_branch") or "main")
-    text = _read_file(client, repo, path, branch)
+    # The policy and its filters file are two reads: both from the commit the branch is at now, so that a merge between
+    # them cannot give a policy of one revision with the filters of another.
+    tip = get(client, f"/repos/{repo}/branches/{quote(branch, safe='/')}")
+    commit = tip.get("commit") if isinstance(tip, Mapping) else None
+    ref = str(commit.get("sha") or "") if isinstance(commit, Mapping) else ""
+    if not _TIP.fullmatch(ref):
+        raise GitHubError(0, f"the tip of {branch} of {repo} cannot be read")
+    text = _read_file(client, repo, path, ref)
     raw = yamlio.load(text)
     filters = raw.get("path_filters") if isinstance(raw, dict) else None
     with tempfile.TemporaryDirectory(prefix="osac-ci-policy-") as tmp:
@@ -676,7 +763,7 @@ def read_policy(client: GitHubClient, repo: str, path: str) -> Policy:
             source = str(PurePosixPath(path).parent / relative)
             target = here / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(_read_file(client, repo, source, branch), encoding="utf-8")
+            target.write_text(_read_file(client, repo, source, ref), encoding="utf-8")
         return load_policy(here / "policy.yml")
 
 
