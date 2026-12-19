@@ -59,6 +59,17 @@ Parameters:
     Default: "512"
     AllowedValues: ["512", "1024", "2048"]
 
+Rules:
+  # Fargate accepts only some pairs: 256 with 512-2048, 512 with 1024-2048 (of the sizes allowed here), 1024 with 2048.
+  # Each of the two parameters is valid alone and a pair that is not supported is refused only when the task is created.
+  CpuMemoryPair:
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref Cpu, "256"], !Contains [["512", "1024", "2048"], !Ref Memory]]
+          - !And [!Equals [!Ref Cpu, "512"], !Contains [["1024", "2048"], !Ref Memory]]
+          - !And [!Equals [!Ref Cpu, "1024"], !Equals [!Ref Memory, "2048"]]
+        AssertDescription: "Fargate supports Cpu 256 with Memory 512, 1024 or 2048; Cpu 512 with 1024 or 2048; Cpu 1024 with 2048"
+
 Conditions:
   ServesMetrics: !Not [!Equals [!Ref MetricsSourceCidr, ""]]
   TellsSlack: !Not [!Equals [!Ref SlackWebhookSecretArn, ""]]
@@ -66,8 +77,12 @@ Conditions:
   TellsAndAsks: !And [!Condition TellsSlack, !Condition AsksChai]
 
 Resources:
+  # The log group outlives the stack: it is what says what the service did. Retention (30 days) expires its content;
+  # deleting the stack leaves the group, and a new stack of the same name needs it deleted by hand first.
   Logs:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !Sub /ecs/${AWS::StackName}
       RetentionInDays: 30
@@ -529,14 +544,19 @@ Resources:
         - {Key: Name, Value: !Ref "AWS::StackName"}
         - {Key: Project, Value: osac-ci-autopilot}
       HealthCheckGracePeriodSeconds: 60
+      # Stop the old task before the new one starts: two running at once would both act on every pull request (there is
+      # no leader lease yet). A deploy is about a minute without the service, which GitHub's own retries and the
+      # sweep make up for.
       DeploymentConfiguration:
-        MinimumHealthyPercent: 100
-        MaximumPercent: 200
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
         DeploymentCircuitBreaker: {Enable: true, Rollback: true}
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED
-          Subnets: !Ref SubnetIds
+          # Only the two subnets that have a mount target of the history file system: a task in another zone could not
+          # mount it and would not start.
+          Subnets: [!Select [0, !Ref SubnetIds], !Select [1, !Ref SubnetIds]]
           SecurityGroups: [!Ref TaskSecurityGroup]
       LoadBalancers:
         - {ContainerName: autopilot, ContainerPort: 8086, TargetGroupArn: !Ref TargetGroup}

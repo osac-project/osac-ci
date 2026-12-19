@@ -87,3 +87,64 @@ def test_the_code_may_describe_its_own_service_and_knows_its_name() -> None:
     environment = {e["Name"]: e["Value"] for e in ours["Environment"]}
     assert environment["AUTOPILOT_ECS_SERVICE"] == name
     assert environment["AUTOPILOT_ECS_CLUSTER"] == {"Ref": "Cluster"}
+
+
+# --- one writer, a place for the history, a log that stays, and sizes Fargate accepts ---------------------------
+
+
+def _template() -> dict[str, Any]:
+    return yaml.load(TEMPLATE.read_text(), Loader=_Loader)  # type: ignore[no-any-return]  # noqa: S506 - our own template
+
+
+def test_a_deploy_stops_the_old_task_before_it_starts_the_new_one() -> None:
+    """Two tasks running at once would both act on every pull request: there is no leader lease yet."""
+    configuration = _service()["DeploymentConfiguration"]
+    assert (configuration["MinimumHealthyPercent"], configuration["MaximumPercent"]) == (0, 100)
+    assert configuration["DeploymentCircuitBreaker"] == {"Enable": True, "Rollback": True}
+
+
+def test_the_tasks_run_only_in_the_subnets_that_have_a_mount_target_of_the_history() -> None:
+    template = _template()
+    targets = [
+        r["Properties"]["SubnetId"] for r in template["Resources"].values() if r["Type"] == "AWS::EFS::MountTarget"
+    ]
+    assert len(targets) == 2
+    network = _service()["NetworkConfiguration"]["AwsvpcConfiguration"]
+    assert network["Subnets"] == targets, "a task in a third zone could not mount the history and would not start"
+
+
+def test_the_log_group_is_kept_when_the_stack_is_deleted() -> None:
+    groups = [r for r in _template()["Resources"].values() if r["Type"] == "AWS::Logs::LogGroup"]
+    [group] = groups
+    assert group["DeletionPolicy"] == "Retain" and group["UpdateReplacePolicy"] == "Retain"
+
+
+def _holds(node: Any, values: dict[str, str]) -> bool:
+    """CloudFormation's rule functions, enough to evaluate the size rule."""
+    ((function, argument),) = node.items()
+    match function:
+        case "Or":
+            return any(_holds(item, values) for item in argument)
+        case "And":
+            return all(_holds(item, values) for item in argument)
+        case "Equals":
+            return _value(argument[0], values) == _value(argument[1], values)
+        case "Contains":
+            return _value(argument[1], values) in argument[0]
+    raise AssertionError(f"unexpected function {function}")
+
+
+def _value(node: Any, values: dict[str, str]) -> Any:
+    return values[node["Ref"]] if isinstance(node, dict) else node
+
+
+def test_only_the_cpu_and_memory_pairs_fargate_accepts_pass_the_size_rule() -> None:
+    template = _template()
+    assertion = template["Rules"]["CpuMemoryPair"]["Assertions"][0]["Assert"]
+    cpus = template["Parameters"]["Cpu"]["AllowedValues"]
+    memories = template["Parameters"]["Memory"]["AllowedValues"]
+    fargate = {("256", "512"), ("256", "1024"), ("256", "2048"), ("512", "1024"), ("512", "2048"), ("1024", "2048")}
+    passing = {(c, m) for c in cpus for m in memories if _holds(assertion, {"Cpu": c, "Memory": m})}
+    assert passing == fargate
+    defaults = (template["Parameters"]["Cpu"]["Default"], template["Parameters"]["Memory"]["Default"])
+    assert defaults in passing, "the defaults are a pair that is accepted"

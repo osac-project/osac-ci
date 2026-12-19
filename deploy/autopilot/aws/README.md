@@ -32,7 +32,7 @@ aws cloudformation deploy --region $REGION --stack-name autopilot --template-fil
 ```
 
 The configuration file names the secrets as `/tmp/autopilot/app-key.pem` and `/tmp/autopilot/webhook-secret`; put the
-history under `/tmp/history` (it is lost when the task is replaced until it has a shared store).
+history under `/data/history`, the retained file system the task mounts (under `/tmp` it is lost when the task is replaced).
 
 **Commands in comments** (optional, per repository: `commands: true`): an organization member writes `@ci-autopilot
 <command>` at the start of a line of a comment on a pull request and the service answers in a comment. `help` lists them;
@@ -83,7 +83,7 @@ Without the parameter and the key nothing changes.
 One task (`DesiredCount` 0 or 1): two would both act on every pull request. Two tasks need a leader lease, which is not
 built yet; until then a failed task is replaced in about a minute.
 
-Delete the stack to remove everything but the secrets, the image and the log group's data.
+Delete the stack to remove everything but the secrets, the image, the history file system and the log group (it is retained: delete it by hand before creating a stack of the same name again).
 
 ## Cost
 
