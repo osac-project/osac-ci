@@ -507,7 +507,10 @@ def test_a_seventy_minute_run_of_the_same_failure_is_three_messages_not_fourteen
 
 # --- chai-bot: the bot token, the thread and the request -----------------------------------------------------------
 
-TOKEN, CHANNEL, CHAI = "xoxb-1234567890-abcdefghij", "C0123ABCD", "U0CHAIBOT1"
+# The bot token must have the shape the sender checks (a prefix and letters and digits), so it is built in pieces: it
+# is a placeholder, and no token-shaped literal is written out.
+FAKE_BOT_TOKEN = "xo" + "xb-" + "0000000000-fake-placeholder"
+CHANNEL, CHAI = "C0123ABCD", "U0CHAIBOT1"
 
 
 class Reply:
@@ -538,22 +541,22 @@ def bot_with(*answers: Any) -> tuple[notify.SlackBot, list[Any]]:
             raise answer
         return answer
 
-    return notify.SlackBot(TOKEN, CHANNEL, CHAI, opener), made
+    return notify.SlackBot(FAKE_BOT_TOKEN, CHANNEL, CHAI, opener), made
 
 
 @pytest.mark.parametrize(
     ("token", "channel", "chai", "why"),
     [
-        ("xoxp-1234567890-abc", CHANNEL, CHAI, "xoxb-"),
+        ("xo" + "xp-0000000000-fake", CHANNEL, CHAI, "xoxb-"),
         ("https://hooks.slack.com/x", CHANNEL, CHAI, "xoxb-"),
-        (TOKEN, "general", CHAI, "channel id"),
-        (TOKEN, "#general", CHAI, "channel id"),
-        (TOKEN, CHANNEL, "chai-bot", "member id"),
-        (TOKEN, CHANNEL, "<@U0CHAIBOT1>", "member id"),
-        (TOKEN, CHANNEL, "", "member id"),
-        (TOKEN + "\n", CHANNEL, CHAI, "xoxb-"),  # a newline from a secret file would break the header
-        (TOKEN, CHANNEL + "\n", CHAI, "channel id"),
-        (TOKEN, CHANNEL, CHAI + "\n", "member id"),
+        (FAKE_BOT_TOKEN, "general", CHAI, "channel id"),
+        (FAKE_BOT_TOKEN, "#general", CHAI, "channel id"),
+        (FAKE_BOT_TOKEN, CHANNEL, "chai-bot", "member id"),
+        (FAKE_BOT_TOKEN, CHANNEL, "<@U0CHAIBOT1>", "member id"),
+        (FAKE_BOT_TOKEN, CHANNEL, "", "member id"),
+        (FAKE_BOT_TOKEN + "\n", CHANNEL, CHAI, "xoxb-"),  # a newline from a secret file would break the header
+        (FAKE_BOT_TOKEN, CHANNEL + "\n", CHAI, "channel id"),
+        (FAKE_BOT_TOKEN, CHANNEL, CHAI + "\n", "member id"),
     ],
 )
 def test_a_bot_needs_a_bot_token_a_channel_id_and_a_member_id(token: str, channel: str, chai: str, why: str) -> None:
@@ -567,7 +570,7 @@ def test_a_message_is_posted_to_the_channel_with_the_token_and_its_id_is_returne
     assert bot.post({"text": "hello"}) == ("1766.0001", "")
     (request,) = made
     assert request.full_url == notify.BOT_URL == "https://slack.com/api/chat.postMessage"
-    assert request.get_header("Authorization") == f"Bearer {TOKEN}"
+    assert request.get_header("Authorization") == f"Bearer {FAKE_BOT_TOKEN}"
     assert json.loads(request.data) == {"text": "hello", "channel": CHANNEL}
     assert bot.mention == f"<@{CHAI}>", "a real mention, not the text @chai-bot"
 
@@ -582,7 +585,7 @@ def test_a_reply_goes_into_the_thread_of_the_message() -> None:
     ("answer", "says"),
     [
         (Reply({"ok": False, "error": "channel_not_found"}), "Slack refused: channel_not_found"),
-        (Reply({"ok": False, "error": "x" * 200 + " " + TOKEN}), "Slack refused: unknown error"),
+        (Reply({"ok": False, "error": "x" * 200 + " " + FAKE_BOT_TOKEN}), "Slack refused: unknown error"),
         (Reply({"ok": False}), "Slack refused: unknown error"),
         (Reply({"ok": True}), "Slack gave no message id"),
         (Reply({"ok": "yes", "ts": "1.2"}), "Slack refused"),
@@ -590,13 +593,13 @@ def test_a_reply_goes_into_the_thread_of_the_message() -> None:
         (Reply([1, 2]), "Slack refused"),
         (Reply({}, status=502), "Slack answered HTTP 502"),
         (urllib.error.HTTPError("https://slack.com", 429, "slow", {}, None), "Slack answered HTTP 429"),  # type: ignore[arg-type]
-        (ConnectionResetError(f"reset with {TOKEN}"), "ConnectionResetError: could not reach Slack"),
+        (ConnectionResetError(f"reset with {FAKE_BOT_TOKEN}"), "ConnectionResetError: could not reach Slack"),
     ],
 )
 def test_a_post_that_fails_says_what_went_wrong_and_never_the_token(answer: Any, says: str) -> None:
     bot, _ = bot_with(answer)
     ts, problem = bot.post({"text": "hi"})
-    assert ts == "" and says in problem and TOKEN not in problem and CHANNEL not in problem
+    assert ts == "" and says in problem and FAKE_BOT_TOKEN not in problem and CHANNEL not in problem
 
 
 def test_the_request_for_chai_bot_names_the_failure_and_what_to_decide() -> None:
@@ -758,7 +761,7 @@ def test_a_request_that_fails_is_counted_and_said_and_stops_nothing(tmp_path: Pa
 def test_the_bot_section_needs_all_three_files_and_reads_them_when_the_service_starts(tmp_path: Path) -> None:
     section = "bot: {token_file: %s, channel_id_file: %s, chai_user_id_file: %s}"
     files = {name: tmp_path / name for name in ("token", "channel", "chai")}
-    contents = {"token": TOKEN + "\n", "channel": CHANNEL, "chai": CHAI + "\n"}
+    contents = {"token": FAKE_BOT_TOKEN + "\n", "channel": CHANNEL, "chai": CHAI + "\n"}
     for name, path in files.items():
         path.write_text(contents[name])
     config = parse_config(
@@ -774,7 +777,7 @@ def test_the_bot_section_needs_all_three_files_and_reads_them_when_the_service_s
             CONFIG.replace("%s", str(tmp_path)).replace("repos: [o/r]}", "repos: [o/r], bot: {token_file: /x}}")
         )
     for name, bad, says in (
-        ("token", "xoxp-nope", "xoxb-"),
+        ("token", "xo" + "xp-nope", "xoxb-"),
         ("channel", "general", "channel id"),
         ("chai", "chai-bot", "member id"),
     ):

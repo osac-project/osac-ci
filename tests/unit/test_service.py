@@ -26,7 +26,7 @@ from osac_ci.service import auth, reconcile, server, webhook, work
 from osac_ci.service.config import ConfigError, Repo, parse_config, read_secret
 
 pytestmark = pytest.mark.unit
-SECRET = b"s3cret"
+FAKE_WEBHOOK_SECRET = b"fake-webhook-secret"
 SHA = "a" * 40
 CONFIG = """
 webhook_secret_file: /run/secret
@@ -38,7 +38,7 @@ repos:
 """
 
 
-def signed(body: bytes, secret: bytes = SECRET) -> str:
+def signed(body: bytes, secret: bytes = FAKE_WEBHOOK_SECRET) -> str:
     return "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
 
 
@@ -47,11 +47,11 @@ def signed(body: bytes, secret: bytes = SECRET) -> str:
 
 def test_a_delivery_signed_with_the_secret_is_accepted_and_nothing_else_is() -> None:
     body = b'{"x":1}'
-    assert webhook.signature_ok(SECRET, body, signed(body))
-    assert not webhook.signature_ok(SECRET, body, signed(body, b"other"))
-    assert not webhook.signature_ok(SECRET, body + b" ", signed(body)), "a changed body"
-    assert not webhook.signature_ok(SECRET, body, None)
-    assert not webhook.signature_ok(SECRET, body, signed(body).removeprefix("sha256="))
+    assert webhook.signature_ok(FAKE_WEBHOOK_SECRET, body, signed(body))
+    assert not webhook.signature_ok(FAKE_WEBHOOK_SECRET, body, signed(body, b"other"))
+    assert not webhook.signature_ok(FAKE_WEBHOOK_SECRET, body + b" ", signed(body)), "a changed body"
+    assert not webhook.signature_ok(FAKE_WEBHOOK_SECRET, body, None)
+    assert not webhook.signature_ok(FAKE_WEBHOOK_SECRET, body, signed(body).removeprefix("sha256="))
     assert not webhook.signature_ok(b"", body, signed(body, b"")), "no secret accepts nothing"
 
 
@@ -277,7 +277,7 @@ def make(
 
     return server.Service(
         parse_config(config),
-        SECRET,
+        FAKE_WEBHOOK_SECRET,
         Clients(gh or Gh()),
         policies=FakePolicies(),  # type: ignore[arg-type]
         reconcile_fn=fake_reconcile,
@@ -286,7 +286,9 @@ def make(
     )
 
 
-def deliver(service: server.Service, event: str, payload: Any, delivery: str = "d1", secret: bytes = SECRET) -> int:
+def deliver(
+    service: server.Service, event: str, payload: Any, delivery: str = "d1", secret: bytes = FAKE_WEBHOOK_SECRET
+) -> int:
     body = json.dumps(payload).encode()
     return service.receive(event, delivery, body, signed(body, secret))
 
@@ -747,7 +749,9 @@ def sse(*objects: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def relayed(body: Mapping[str, Any], event: str = "pull_request", secret: bytes = SECRET, delivery: str = "r1") -> dict:
+def relayed(
+    body: Mapping[str, Any], event: str = "pull_request", secret: bytes = FAKE_WEBHOOK_SECRET, delivery: str = "r1"
+) -> dict:
     raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
     return {"x-github-event": event, "x-github-delivery": delivery, "x-hub-signature-256": signed(raw, secret),
             "body": body}  # fmt: skip
@@ -764,7 +768,9 @@ def test_a_relayed_delivery_is_written_back_in_githubs_form_and_its_signature_ch
     relay_lines = sse(good, forged, escaped, {"body": {"x": 1}})  # the last one is not a delivery
     from osac_ci.service import relay
 
-    relay.forward(relay_lines, SECRET, lambda *a: got.append(a) or 202, lambda kind, **f: said.append(kind))
+    relay.forward(
+        relay_lines, FAKE_WEBHOOK_SECRET, lambda *a: got.append(a) or 202, lambda kind, **f: said.append(kind)
+    )
     assert [(e, d) for e, d, _, _ in got] == [("pull_request", "r1"), ("issue_comment", "r3")]
     assert got[0][2] == json.dumps(good["body"], separators=(",", ":"), ensure_ascii=False).encode()
     assert got[1][2] == ascii_raw
@@ -783,8 +789,10 @@ def test_the_relay_connects_again_with_a_growing_pause_until_stopped() -> None:
             raise OSError("reset")  # two failures in a row: the pause doubles
         return []
 
-    relay.run("https://smee.io/x", SECRET, lambda *a: 202, lambda kind, **f: None, stopped=lambda: len(calls) >= 3,
-              connect=connect, sleep=pauses.append)  # fmt: skip
+    relay.run(
+        "https://smee.io/x", FAKE_WEBHOOK_SECRET, lambda *a: 202, lambda kind, **f: None,
+        stopped=lambda: len(calls) >= 3, connect=connect, sleep=pauses.append,
+    )  # fmt: skip
     assert len(calls) == 3 and pauses == [2.0, 4.0]
 
 

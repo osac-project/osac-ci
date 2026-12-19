@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from test_history import FullPlan
-from test_scale import CONFIG, SECRET, SHA, Clock, Gh, NoPolicies
+from test_scale import CONFIG, FAKE_WEBHOOK_SECRET, SHA, Clock, Gh, NoPolicies
 
 from osac_ci.github.api import Response
 from osac_ci.service import merges, server
@@ -167,7 +167,7 @@ def service(tmp_path: Path | None, api: Api, merged: dict[int, dict[str, Any]]) 
 
     extra = f"history: {{path: {tmp_path}}}\n" if tmp_path else ""
     made = server.Service(
-        parse_config(CONFIG + extra), SECRET, gh,  # type: ignore[arg-type]
+        parse_config(CONFIG + extra), FAKE_WEBHOOK_SECRET, gh,  # type: ignore[arg-type]
         policies=NoPolicies(),  # type: ignore[arg-type]
         reconcile_fn=reconcile, apply_fn=lambda *a, **k: (),
         say=lambda kind, **f: said.append({"kind": kind, **f}), clock=gh.clock,

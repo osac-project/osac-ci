@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from test_service import CONFIG, SECRET, deliver, repo
+from test_service import CONFIG, FAKE_WEBHOOK_SECRET, deliver, repo
 
 from osac_ci.github.api import Response
 from osac_ci.service import server
@@ -191,7 +191,7 @@ def simulate(settings: str, *, conditional: bool, scale: int = 1, seed: int = 7,
     config = parse_config(CONFIG.replace("debounce_seconds: 0\njob_debounce_seconds: 0\n", settings))
     service = server.Service(
         config,
-        SECRET,
+        FAKE_WEBHOOK_SECRET,
         Conditional(gh) if conditional else gh,  # type: ignore[arg-type]
         policies=NoPolicies(),  # type: ignore[arg-type]
         reconcile_fn=reconcile,

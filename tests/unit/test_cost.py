@@ -17,7 +17,7 @@ from osac_ci.service import cost
 from osac_ci.service.config import ConfigError, parse_config
 
 NOW = dt.datetime(2026, 12, 5, 14, 30, 7, tzinfo=dt.UTC)
-SECRET = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"  # the key of AWS's own documentation: not a secret
+FAKE_AWS_SECRET = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"  # the key of AWS's own documentation: not a secret
 
 
 def test_the_signature_is_the_one_the_aws_sdk_makes_for_the_same_request() -> None:
@@ -25,28 +25,29 @@ def test_the_signature_is_the_one_the_aws_sdk_makes_for_the_same_request() -> No
     mistake in the signing cannot hide behind a test that agrees with itself."""
     body = json.dumps(cost.request_body("autopilot-trial", dt.date(2026, 12, 5))).encode()
     plain = cost.sign(
-        cost.Credentials("AKIDEXAMPLE", SECRET), service="ce", region="us-east-1", host=cost.HOST, target=cost.TARGET,
-        payload=body, now=NOW,
+        cost.Credentials("AKIDEXAMPLE", FAKE_AWS_SECRET),
+        service="ce", region="us-east-1", host=cost.HOST, target=cost.TARGET, payload=body, now=NOW,
     )  # fmt: skip
     assert plain["authorization"].endswith("Signature=714ba4a232bccf17912a6ae276d82b8f609419dfb7de763d459f3a096f4cd215")
     assert "SignedHeaders=content-type;host;x-amz-date;x-amz-target," in plain["authorization"]
     assert plain["x-amz-date"] == "20261205T143007Z"
-    token = "IQoJb3JpZ2luX2VjEXAMPLETOKEN=="
+    fake_session_token = "IQoJb3JpZ2luX2VjEXAMPLETOKEN=="
     held = cost.sign(
-        cost.Credentials("AKIDEXAMPLE", SECRET, token), service="ce", region="us-east-1", host=cost.HOST,
+        cost.Credentials("AKIDEXAMPLE", FAKE_AWS_SECRET, fake_session_token),
+        service="ce", region="us-east-1", host=cost.HOST,
         target=cost.TARGET, payload=body, now=NOW,
     )  # fmt: skip
     assert held["authorization"].endswith("Signature=94ae968f170baf56eee93d032b976f76b3fec5e69c1c988ff4bffd9403c5796d")
-    assert held["x-amz-security-token"] == token and "x-amz-security-token" in held["authorization"]
+    assert held["x-amz-security-token"] == fake_session_token and "x-amz-security-token" in held["authorization"]
 
 
 def test_a_change_of_the_request_changes_the_signature() -> None:
-    creds = cost.Credentials("AKIDEXAMPLE", SECRET)
+    creds = cost.Credentials("AKIDEXAMPLE", FAKE_AWS_SECRET)
     args: dict[str, Any] = {"service": "ce", "region": "us-east-1", "host": cost.HOST, "target": cost.TARGET}
     first = cost.sign(creds, payload=b"{}", now=NOW, **args)["authorization"]
     assert cost.sign(creds, payload=b"{ }", now=NOW, **args)["authorization"] != first
     assert cost.sign(creds, payload=b"{}", now=NOW + dt.timedelta(seconds=1), **args)["authorization"] != first
-    other = cost.Credentials("AKIDEXAMPLE", SECRET + "x")
+    other = cost.Credentials("AKIDEXAMPLE", FAKE_AWS_SECRET + "x")
     assert cost.sign(other, payload=b"{}", now=NOW, **args)["authorization"] != first
 
 
@@ -149,7 +150,10 @@ def test_an_answer_with_nothing_in_it_is_an_empty_snapshot_not_an_error() -> Non
 
 def reader(opener: Any) -> cost.CostSnapshot:
     return cost.read(
-        "autopilot-trial", get_credentials=lambda: cost.Credentials("AKID", SECRET), opener=opener, clock=lambda: NOW
+        "autopilot-trial",
+        get_credentials=lambda: cost.Credentials("AKID", FAKE_AWS_SECRET),
+        opener=opener,
+        clock=lambda: NOW,
     )
 
 
@@ -192,7 +196,7 @@ def test_a_refusal_an_unreachable_service_and_a_strange_answer_are_cost_errors_t
 
     with pytest.raises(cost.CostError, match=r"HTTP 400 AccessDeniedException") as caught:
         reader(denied)
-    assert "secret detail" not in str(caught.value) and SECRET not in str(caught.value)
+    assert "secret detail" not in str(caught.value) and FAKE_AWS_SECRET not in str(caught.value)
 
     def down(*_a: Any, **_k: Any) -> Raw:
         raise urllib.error.URLError("no route")

@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
-from test_service import CONFIG, SECRET, SHA, deliver, repo
+from test_service import CONFIG, FAKE_WEBHOOK_SECRET, SHA, deliver, repo
 
 from osac_ci.github.api import GitHubError, Response
 from osac_ci.service import server, work
@@ -241,7 +241,7 @@ class World:
                 )
                 + extra
             ),
-            SECRET,
+            FAKE_WEBHOOK_SECRET,
             self.gh,  # type: ignore[arg-type]
             policies=NoPolicies(flakes),  # type: ignore[arg-type]
             reconcile_fn=self.reconcile,
