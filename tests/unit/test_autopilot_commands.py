@@ -155,6 +155,7 @@ class Gh:
         self.rerun_statuses: list[int] = []  # one for each request, in turn, before the one above
         self.rerun_raises_at: int | None = None  # the request (counted from 1) that fails as a dropped connection does
         self.post_failures = 0  # replies that GitHub refuses before it takes one
+        self.post_lost = 0  # replies that GitHub takes and whose response is lost (the client sees a 502)
         self.existing: list[dict[str, Any]] = []  # comments on the pull request that are not answers of this run
 
     def say(self, ident: int, body: str, **kw: Any) -> int:
@@ -176,6 +177,10 @@ class Gh:
         if method == "POST" and path.startswith(base) and path.endswith("/comments"):
             if self.post_failures > 0:
                 self.post_failures -= 1
+                return Response(502, {}, {})
+            if self.post_lost > 0:
+                self.post_lost -= 1
+                self.posts.append((path, body["body"]))
                 return Response(502, {}, {})
             self.posts.append((path, body["body"]))
             return Response(201, {"id": 900 + len(self.posts)}, {})
@@ -574,7 +579,10 @@ def test_a_re_run_whose_answer_is_not_known_is_said_and_not_asked_for_again(tmp_
     ask(service, gh, "@ci-autopilot retest")
     assert gh.reruns == [1, 2], "the first was asked, the second dropped, the third not tried"
     text = gh.posts[0][1]
-    assert "unit a" in text and "may have started" in text and "not tried after the error" in text
+    assert "Running again: `unit a`." in text, "the first one did start"
+    assert "`unit b`: no answer from GitHub, so it may be running again" in text
+    assert "`unit b` was not run again" not in text, "an unconfirmed request is not said to have not run"
+    assert "`unit c` was not run again: not tried" in text
     assert service._retests[("o/r", SHA)] == 1, "the use counts: a job may be running"  # noqa: SLF001
 
 
@@ -656,3 +664,53 @@ def test_a_comment_with_only_a_command_is_not_also_reported_as_ignored(tmp_path:
     signature = "sha256=" + hmac.new(b"s", payload, hashlib.sha256).hexdigest()
     assert service.receive("issue_comment", "d-cmd", payload, signature) == 202
     assert said(service, "queued") and not said(service, "ignored")
+
+
+def test_a_retry_of_a_command_keeps_the_priority_of_the_first_try(tmp_path: Path) -> None:
+    """A retry that were background work would be dropped when the request budget is low: no sweep queues commands."""
+    gh = Gh()
+    service = start(tmp_path, gh, plan())
+    service._policies = Failing()  # type: ignore[assignment]  # noqa: SLF001
+    gh.say(1, "@ci-autopilot status")
+    service.handle(("cmd", "o/r", 1))
+    assert ("cmd", "o/r", 1) in service._urgent  # noqa: SLF001
+
+
+def test_a_reply_that_github_took_and_whose_response_was_lost_is_not_posted_again(tmp_path: Path) -> None:
+    gh = Gh()
+    service = start(tmp_path, gh, plan(FAILED))
+    gh.say(1, "@ci-autopilot retest")
+    gh.post_lost = 1
+    service.handle(("cmd", "o/r", 1))
+    assert len(gh.posts) == 1 and gh.reruns == [1], "GitHub has the reply; the client saw a 502"
+    service.handle(("cmd", "o/r", 1))  # the try that was queued
+    assert len(gh.posts) == 1 and gh.reruns == [1], "found by its marker: not a second reply, not a second re-run"
+    assert service.commands[("retest", "answered")] == 1 and not service._replies  # noqa: SLF001
+
+
+def test_the_prepared_reply_is_kept_between_tries_and_dropped_when_the_tries_are_over(tmp_path: Path) -> None:
+    gh = Gh()
+    service = start(tmp_path, gh, plan(FAILED))
+    gh.say(1, "@ci-autopilot retest")
+    gh.post_failures = 99
+    service.handle(("cmd", "o/r", 1))
+    assert "command:1" in service._replies and gh.reruns == [1]  # noqa: SLF001
+    service.handle(("cmd", "o/r", 1))
+    service.handle(("cmd", "o/r", 1))
+    assert not service._replies, "no try is left: nothing is kept"  # noqa: SLF001
+    assert gh.reruns == [1], "three tries, one re-run"
+    assert service.commands[("retest", "failed")] == 1
+
+
+def test_a_prepared_reply_is_not_evicted_by_other_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "LOOKUPS_KEPT", 1)
+    gh = Gh()
+    service = start(tmp_path, gh, plan(FAILED))
+    gh.say(1, "@ci-autopilot retest")
+    gh.post_failures = 1
+    service.handle(("cmd", "o/r", 1))
+    for other in (2, 3):
+        gh.say(other, "@ci-autopilot help")
+        service.handle(("cmd", "o/r", other))
+    service.handle(("cmd", "o/r", 1))
+    assert gh.reruns == [1], "the re-run is not asked for again whatever happened to the other commands"

@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -228,6 +228,10 @@ def ci_runs(
     for run in sorted(runs, key=lambda r: int(r["id"]), reverse=True)[:RUNS_LOOKED_AT]:
         jobs = run_jobs(client, repo, sha, int(run["id"]))
         if jobs is not None:
+            if not jobs and run.get("status") == "completed":
+                # A finished run has jobs: an empty answer is a read that told nothing, and an empty list reads as
+                # nothing failing and nothing running, which is a pass. An unfinished run with none is just starting.
+                raise GitHubError(200, f"the jobs of run {int(run['id'])} came back empty for a completed run")
             return [(run, jobs)]
     by_run: dict[int, list[Mapping[str, Any]]] = {}
     for check in recent_checks(client, repo, sha):
@@ -340,9 +344,18 @@ def jira_line(client: GitHubClient, repo: str, sha: str, number: int, rule: Jira
     pull requests of the commit, naming them, and both write the same."""
     pull = get(client, f"/repos/{repo}/pulls/{number}")  # the title and the labels are not in the E2E decision's inputs
     verdicts = {number: jira_state(pull if isinstance(pull, Mapping) else {}, rule)}
-    sharing = get(client, f"/repos/{repo}/commits/{sha}/pulls")
-    for other in sharing if isinstance(sharing, list) else []:
-        if isinstance(other, Mapping) and other.get("state") == "open" and isinstance(other.get("number"), int):
+    # Every page, and only the open pull requests whose head is this commit: the endpoint also names pull requests that
+    # merely contain it. (For a commit that is on the default branch GitHub lists the merged pull request that brought
+    # it, not the open ones: such a commit is shared by no open pull request that this can see.)
+    for other in paginate(client, f"/repos/{repo}/commits/{sha}/pulls"):
+        head = other.get("head") if isinstance(other, Mapping) else None
+        if (
+            isinstance(other, Mapping)
+            and other.get("state") == "open"
+            and isinstance(other.get("number"), int)
+            and isinstance(head, Mapping)
+            and head.get("sha") == sha
+        ):
             verdicts.setdefault(int(other["number"]), jira_state(other, rule))
     if len(verdicts) == 1:
         return verdicts[number]
@@ -416,7 +429,7 @@ def _run_from_checks(
     shas = [str(c.get("sha") or "") for c in tips if isinstance(c, Mapping)] if isinstance(tips, list) else []
     first: E2eRun | None = None
     for sha in [s for s in shas if _TIP.fullmatch(s)]:
-        for found in _dispatched_on(client, repo, sha, workflow, named):
+        for found in _dispatched_on(client, repo, sha, workflow, named):  # one at a time: a covering run ends it
             if not required or covers(found, required):
                 return found
             first = first or found
@@ -425,9 +438,10 @@ def _run_from_checks(
 
 def _dispatched_on(
     client: GitHubClient, repo: str, sha: str, workflow: str, named: Callable[[str], bool]
-) -> list[E2eRun]:
-    """The runs of ``workflow`` named by ``named`` whose jobs are check runs on ``sha``, newest first."""
-    runs: list[E2eRun] = []
+) -> Iterator[E2eRun]:
+    """The runs of ``workflow`` named by ``named`` whose jobs are check runs on ``sha``, newest first, each read only
+    when the caller asks for the next: the first that covers what is required is enough, and an older run that cannot
+    be read then does not matter."""
     by_run: dict[int, list[Mapping[str, Any]]] = {}
     for check in recent_checks(client, repo, sha):
         found = _RUN_OF_JOB.search(str(check.get("html_url") or check.get("details_url") or ""))
@@ -447,9 +461,8 @@ def _dispatched_on(
             )
             for c in by_run[run_id]
         }
-        runs.append(E2eRun(run_id, str(run.get("status") or ""), str(run.get("conclusion") or ""),
-                            str(run.get("html_url") or ""), jobs, ended_jobs(by_run[run_id], run_id)))  # fmt: skip
-    return runs
+        yield E2eRun(run_id, str(run.get("status") or ""), str(run.get("conclusion") or ""),
+                     str(run.get("html_url") or ""), jobs, ended_jobs(by_run[run_id], run_id))  # fmt: skip
 
 
 def find_run(
@@ -693,21 +706,19 @@ def apply(client: GitHubClient, plan: Plan, settings: Repo, app_id: str, branch:
     """Write the plan: start the E2E run first (a check that says it started is written only once it did), then put
     every check run in its state. Returns what was done, for the log."""
     done: list[str] = []
+    accepted = 0.0
     if not plan.open:
         return ()
     if plan.start:
         inputs = {"number": str(plan.number), "sha": plan.head_sha, "suites": json.dumps(list(plan.start))}
         dispatch(client, plan.repo, settings.e2e_workflow, branch, inputs)
-        marker = next(
-            (c.external_id for c in plan.checks if c.name == E2E_SUM and c.external_id.startswith(STARTED)), ""
-        )
-        _note_dispatch(
-            plan.repo, plan.number, plan.head_sha,
-            float(marker.removeprefix(STARTED)) if marker.removeprefix(STARTED).isdigit() else time.time(),
-        )  # fmt: skip
+        accepted = time.time()  # the window of "it is on its way" starts now, not when the plan was made
+        _note_dispatch(plan.repo, plan.number, plan.head_sha, accepted)
         done.append(f"started the E2E run: {', '.join(plan.start)}")
     own = own_checks(client, plan.repo, plan.head_sha, app_id)
     for check in plan.checks:
+        if plan.start and check.name == E2E_SUM and check.external_id.startswith(STARTED):
+            check = replace(check, external_id=f"{STARTED}{int(accepted)}")  # the marker says when GitHub accepted it
         attempts = DISPATCH_WRITE_ATTEMPTS if plan.start and check.name == E2E_SUM else 1
         how = ""
         for attempt in range(1, attempts + 1):

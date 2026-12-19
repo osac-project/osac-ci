@@ -152,10 +152,16 @@ def no_failed_job(args: str) -> str:
     return f"No job{what} has failed on the latest commit, so there is nothing to judge."
 
 
-def retest(started: Sequence[str], refused: Sequence[tuple[str, str]], left: int) -> str:
+def retest(
+    started: Sequence[str], refused: Sequence[tuple[str, str]], left: int, unconfirmed: Sequence[str] = ()
+) -> str:
+    """The answer to a retest: the jobs started, the ones GitHub refused or that were not tried, and the one whose
+    request got no answer (it may have started: it is said so, and it was not asked for again)."""
     lines: list[str] = []
     if started:
         lines.append(f"Running again: {', '.join(f'`{md(n, 60)}`' for n in started)}.")
+    for name in unconfirmed:
+        lines.append(f"- `{md(name, 60)}`: no answer from GitHub, so it may be running again. Look at the run.")
     for name, why in refused:
         lines.append(f"- `{md(name, 60)}` was not run again: {md(why, 120)}.")
     if not lines:

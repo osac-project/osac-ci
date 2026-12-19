@@ -428,6 +428,8 @@ class Service:
                 retry = tries < COMMAND_TRIES
                 if retry:
                     self._answered.pop(key, None)  # the reservation of this try ends with it
+                else:
+                    self._replies.pop(key, None)  # no try is left: the prepared answer is not kept for ever
                 while len(self._command_tries) > LOOKUPS_KEPT:
                     self._command_tries.popitem(last=False)
             self._say(
@@ -435,7 +437,9 @@ class Service:
                 attempt=tries, retry=retry,
             )  # fmt: skip
             if retry:
-                self._mark(("cmd", repo, comment_id), delay=COMMAND_RETRY_SECONDS * tries, background=True)
+                self._mark(
+                    ("cmd", repo, comment_id), delay=COMMAND_RETRY_SECONDS * tries
+                )  # urgent, as the first try was
                 return
             result = "failed"
         else:
@@ -474,12 +478,16 @@ class Service:
                 self._say("command-ignored", repo=repo, comment=comment_id, pr=number, reason="too many answers")
                 return command.name, "ignored"
             text = self._command_text(repo, number, command, client)
-            with self._lock:  # kept until the reply is accepted: a try that follows only posts it
+            with self._lock:
+                # Kept until the reply is accepted or the tries are over, and never evicted before: a try that follows
+                # posts it, and would otherwise ask for the re-runs again. At most a few commands are in this state.
                 self._replies[key] = (number, text)
-                while len(self._replies) > LOOKUPS_KEPT:
-                    self._replies.popitem(last=False)
         else:
             number, text = ready
+            if self._reply_exists(client, repo, number, comment_id):
+                with self._lock:  # GitHub took the reply and the response was lost: it is done
+                    self._replies.pop(key, None)
+                return command.name, "answered"
         writer = Allowed(client)
         posted = writer.request(
             "POST",
@@ -582,19 +590,17 @@ class Service:
         writer = Allowed(client)
         started: list[str] = []
         refused: list[tuple[str, str]] = []
-        unknown = False  # a request whose outcome is not known: it may have started the job
+        unconfirmed: list[str] = []  # the request whose outcome is not known: it may have started the job
         for position, name in enumerate(wanted[: commands_mod.JOBS_PER_RETEST]):
             try:
                 answer = writer.request("POST", f"/repos/{check_repo(repo)}/actions/jobs/{mine[name].id}/rerun")
-            except (OSError, GitHubError) as exc:
-                # Not retried, as it may have started: the jobs before it are reported as started, this one as not
+            except (OSError, GitHubError):
+                # Not asked for again, as it may have started: the jobs before it are told as started, this one as not
                 # confirmed, and the ones that follow were not tried.
-                unknown = True
-                refused.append(
-                    (name, f"no answer from GitHub ({type(exc).__name__}): it may have started, look at the run")
-                )
+                unconfirmed.append(name)
                 refused.extend(
-                    (rest, "not tried after the error") for rest in wanted[position + 1 : commands_mod.JOBS_PER_RETEST]
+                    (rest, "not tried: the request before it got no answer")
+                    for rest in wanted[position + 1 : commands_mod.JOBS_PER_RETEST]
                 )
                 break
             if answer.status in (200, 201):
@@ -603,13 +609,13 @@ class Service:
                 refused.append((name, f"GitHub answered {answer.status} (the run may still be going)"))
         for name in wanted[commands_mod.JOBS_PER_RETEST :]:
             refused.append((name, "more than the limit for one command"))
-        if not started and not unknown:
-            with (
-                self._lock
-            ):  # GitHub said no to every job: no run again was made, so it does not count against the commit
+        left = commands_mod.RETESTS_PER_COMMIT - used - 1
+        if not started and not unconfirmed:
+            # GitHub said no to every job: no run again was made, so it does not count against the commit.
+            with self._lock:
                 self._retests[(repo, plan.head_sha)] = max(self._retests.get((repo, plan.head_sha), 1) - 1, 0)
-            return commands_mod.retest(started, refused, commands_mod.RETESTS_PER_COMMIT - used)
-        return commands_mod.retest(started, refused, commands_mod.RETESTS_PER_COMMIT - used - 1)
+            left += 1
+        return commands_mod.retest(started, refused, left, unconfirmed)
 
     def _capacity_failure(self, what: str, error: str) -> None:
         if error != self._capacity_failed.get(what):
