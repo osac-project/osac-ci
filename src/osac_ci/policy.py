@@ -6,6 +6,7 @@ The model rejects unknown keys, so a typo is an error, not a silently ignored ru
 
 from __future__ import annotations
 
+import importlib
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +22,46 @@ from osac_ci.rules.labels import QUEUE_BLOCKING_LABELS, REQUIRED_LABELS
 _JOB_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _TIER = re.compile(r"^[a-z][a-z0-9-]{0,19}$")
 _WORKFLOW_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml")  # a file name of .github/workflows, never a path
+
+
+# The names of the two lines the service writes whatever a policy says: the gate a repository requires, and the sum of
+# its E2E suites. Another line of a policy (the Jira reference) may not take either name: both are one check of the
+# commit, and the last write would decide which line a person sees.
+GATE_CHECK = "CI Autopilot"
+E2E_CHECK = "E2E"
+
+
+def _nests_unbounded_repeat(pattern: str) -> bool:
+    """Whether a regular expression repeats something that already repeats without a bound, as ``(a+)+`` does: on a
+    near match such a pattern takes time that grows exponentially with the length of the text. Python's ``re`` has no
+    time limit, so a pattern like that is refused when the policy loads, which keeps a reviewed pattern from holding a
+    worker. (Ambiguity that is only polynomial is bounded by the cut of the title, see title_rule.)"""
+    # The parse tree is the only way to look inside a pattern; the modules are private to ``re`` (3.11 and later).
+    constants = importlib.import_module("re._constants")
+    parser = importlib.import_module("re._parser")
+
+    repeats = {constants.MAX_REPEAT, constants.MIN_REPEAT, getattr(constants, "POSSESSIVE_REPEAT", None)}
+
+    def walk(items: Any, inside: bool) -> bool:
+        for op, arguments in items:
+            if op in repeats:
+                _low, high, body = arguments
+                unbounded = high == constants.MAXREPEAT
+                if unbounded and inside:
+                    return True
+                if walk(body, inside or unbounded):
+                    return True
+            else:
+                for part in arguments if isinstance(arguments, (tuple, list)) else (arguments,):
+                    if isinstance(part, parser.SubPattern) and walk(part, inside):
+                        return True
+                    if isinstance(part, (tuple, list)):
+                        for sub in part:
+                            if isinstance(sub, parser.SubPattern) and walk(sub, inside):
+                                return True
+        return False
+
+    return walk(parser.parse(pattern), False)
 
 
 class PolicyError(ValueError):
@@ -424,6 +465,11 @@ class JiraReference(_Strict):
             re.compile(value)
         except re.error as exc:
             raise ValueError(f"title_pattern is not a regular expression: {exc}") from exc
+        if _nests_unbounded_repeat(value):
+            raise ValueError(
+                "title_pattern repeats something that already repeats without a bound (such as (a+)+): on a title that "
+                "almost matches it takes exponential time. Bound the inner repeat or take the outer one away"
+            )
         return value
 
 
@@ -531,6 +577,22 @@ class Policy(_Strict):
         if job.locks is not None:
             return job.locks
         return () if job.needs_readiness else self.default_locks
+
+    @model_validator(mode="after")
+    def _the_jira_line_has_a_name_of_its_own(self) -> Policy:
+        if self.jira_reference is None:
+            return self
+        taken = {GATE_CHECK, E2E_CHECK, *(job.check for job in self.jobs.values())}
+        for extra in (self.override, self.trust):
+            if extra is not None:
+                taken.add(extra.check_name)
+        if self.jira_reference.check in taken:
+            raise ValueError(
+                f"jira_reference.check {self.jira_reference.check!r} is the name of another check of the service "
+                f"(the gate, the E2E sum, a job, the override or the authorization): it would overwrite that line "
+                f"on the commit. Choose a name of its own"
+            )
+        return self
 
     @model_validator(mode="after")
     def _jobs_use_known_filters(self) -> Policy:

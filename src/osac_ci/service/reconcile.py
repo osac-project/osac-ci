@@ -27,7 +27,7 @@ from osac_ci import yamlio
 from osac_ci.e2e_start import Action, Decision, Inputs, decide, fetch_inputs, line_state, suites_of
 from osac_ci.github.api import DEFAULT_PER_PAGE, MAX_PAGES, GitHubClient, GitHubError, check_repo, get, paginate
 from osac_ci.planner import latest_checks
-from osac_ci.policy import JiraReference, Policy, load_policy
+from osac_ci.policy import E2E_CHECK, GATE_CHECK, JiraReference, Policy, load_policy
 from osac_ci.service.config import Repo
 from osac_ci.service.panel import ci_detail, render
 from osac_ci.service.writer import Check, Existing, dispatch, own_checks, put_check
@@ -35,8 +35,8 @@ from osac_ci.title_rule import check_title
 
 FAILED = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"})
 POLICY_TTL = 60.0  # seconds a policy read from the default branch is kept before it is read again
-GATE = "CI Autopilot"  # the one check a repository can require
-E2E_SUM = "E2E"
+GATE = GATE_CHECK  # the one check a repository can require
+E2E_SUM = E2E_CHECK
 E2E_TITLE = "Autopilot E2E · #{number} · {sha}"  # the name of the E2E run, which webhook.RUN_TITLE reads back
 STARTED = "started:"  # external id of the E2E check once the service started the run: "started:<epoch seconds>"
 START_WINDOW = 600  # seconds a started run may take to show up before it counts as lost and is started again
