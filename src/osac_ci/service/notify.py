@@ -33,7 +33,8 @@ from osac_ci.service.queue import EntryPlan
 
 WEBHOOK_PREFIX = "https://hooks.slack.com/"
 BOT_URL = "https://slack.com/api/chat.postMessage"
-BOT_TOKEN = re.compile(r"xoxb-[A-Za-z0-9-]{10,}")
+BOT_TOKEN_PREFIX = "xoxb-"  # a bot token of a Slack app starts so
+BOT_TOKEN = re.compile(re.escape(BOT_TOKEN_PREFIX) + r"[A-Za-z0-9-]{10,}")
 SLACK_ID = re.compile(r"[A-Z][A-Z0-9]{5,}")  # a channel or a member: C0123ABCD, U0123ABCD
 SLACK_ERROR = re.compile(r"[a-z_]{1,40}")  # what Slack says went wrong is a code like channel_not_found
 FAILED = frozenset(

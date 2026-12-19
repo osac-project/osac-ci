@@ -16,7 +16,7 @@ from osac_ci.service.config import ConfigError, parse_config
 from osac_ci.service.queue import EntryPlan
 from osac_ci.service.reconcile import CiState, JobEnd
 
-HOOK = "https://hooks.slack.com/services/T0/B0/secretsecret"
+FAKE_HOOK = notify.WEBHOOK_PREFIX + "services/T0/B0/fake-placeholder"  # a placeholder: the prefix is the module's
 SHA = "e" * 40
 CI_RUN, E2E_RUN = 500, 600
 
@@ -149,8 +149,8 @@ def test_a_post_says_what_went_wrong_and_never_the_address() -> None:
         sent.append((request.full_url, request.get_method(), request.data, timeout))
         return Answer(200)
 
-    assert notify.Slack(HOOK, ok).send({"text": "hi"}) == ""
-    assert sent == [(HOOK, "POST", b'{"text": "hi"}', notify.SEND_TIMEOUT)]
+    assert notify.Slack(FAKE_HOOK, ok).send({"text": "hi"}) == ""
+    assert sent == [(FAKE_HOOK, "POST", b'{"text": "hi"}', notify.SEND_TIMEOUT)]
 
     def refused(request: Any, timeout: float) -> Answer:
         raise urllib.error.HTTPError(request.full_url, 403, "no", {}, None)  # type: ignore[arg-type]
@@ -159,8 +159,8 @@ def test_a_post_says_what_went_wrong_and_never_the_address() -> None:
         raise ConnectionResetError(f"reset talking to {request.full_url}")
 
     for opener, expected in ((refused, "HTTP 403"), (dropped, "ConnectionResetError")):
-        problem = notify.Slack(HOOK, opener).send({"text": "hi"})
-        assert expected in problem and "secretsecret" not in problem and HOOK not in problem
+        problem = notify.Slack(FAKE_HOOK, opener).send({"text": "hi"})
+        assert expected in problem and "fake-placeholder" not in problem and FAKE_HOOK not in problem
 
 
 # --- the service ------------------------------------------------------------------------------------------------------
@@ -507,9 +507,9 @@ def test_a_seventy_minute_run_of_the_same_failure_is_three_messages_not_fourteen
 
 # --- chai-bot: the bot token, the thread and the request -----------------------------------------------------------
 
-# The bot token must have the shape the sender checks (a prefix and letters and digits), so it is built in pieces: it
-# is a placeholder, and no token-shaped literal is written out.
-FAKE_BOT_TOKEN = "xo" + "xb-" + "0000000000-fake-placeholder"
+# The sender checks the shape of a bot token (its prefix, then letters and digits): the placeholder takes the prefix
+# from the module, so that no token-shaped literal is written out in the tests.
+FAKE_BOT_TOKEN = notify.BOT_TOKEN_PREFIX + "0000000000-fake-placeholder"
 CHANNEL, CHAI = "C0123ABCD", "U0CHAIBOT1"
 
 
@@ -547,7 +547,7 @@ def bot_with(*answers: Any) -> tuple[notify.SlackBot, list[Any]]:
 @pytest.mark.parametrize(
     ("token", "channel", "chai", "why"),
     [
-        ("xo" + "xp-0000000000-fake", CHANNEL, CHAI, "xoxb-"),
+        ("fake-user-token-placeholder", CHANNEL, CHAI, "xoxb-"),
         ("https://hooks.slack.com/x", CHANNEL, CHAI, "xoxb-"),
         (FAKE_BOT_TOKEN, "general", CHAI, "channel id"),
         (FAKE_BOT_TOKEN, "#general", CHAI, "channel id"),
@@ -777,7 +777,7 @@ def test_the_bot_section_needs_all_three_files_and_reads_them_when_the_service_s
             CONFIG.replace("%s", str(tmp_path)).replace("repos: [o/r]}", "repos: [o/r], bot: {token_file: /x}}")
         )
     for name, bad, says in (
-        ("token", "xo" + "xp-nope", "xoxb-"),
+        ("token", "fake-user-token-placeholder", "xoxb-"),
         ("channel", "general", "channel id"),
         ("chai", "chai-bot", "member id"),
     ):

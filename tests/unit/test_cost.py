@@ -17,27 +17,28 @@ from osac_ci.service import cost
 from osac_ci.service.config import ConfigError, parse_config
 
 NOW = dt.datetime(2026, 12, 5, 14, 30, 7, tzinfo=dt.UTC)
-FAKE_AWS_SECRET = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"  # the key of AWS's own documentation: not a secret
+FAKE_AWS_SECRET = "fake-aws-secret"
 
 
 def test_the_signature_is_the_one_the_aws_sdk_makes_for_the_same_request() -> None:
-    """The two signatures were made by botocore for this request (the body, the time and the keys below), so a
-    mistake in the signing cannot hide behind a test that agrees with itself."""
+    """The two signatures were made by botocore (SigV4Auth, its clock at NOW) for this request: the body, the time and
+    the placeholder keys below. So a mistake in the signing cannot hide behind a test that agrees with itself. (The same
+    harness gave, for the key of AWS's documentation, the signatures this test had before, to the last digit.)"""
     body = json.dumps(cost.request_body("autopilot-trial", dt.date(2026, 12, 5))).encode()
     plain = cost.sign(
         cost.Credentials("AKIDEXAMPLE", FAKE_AWS_SECRET),
         service="ce", region="us-east-1", host=cost.HOST, target=cost.TARGET, payload=body, now=NOW,
     )  # fmt: skip
-    assert plain["authorization"].endswith("Signature=714ba4a232bccf17912a6ae276d82b8f609419dfb7de763d459f3a096f4cd215")
+    assert plain["authorization"].endswith("Signature=3f545c40a6c62c351da2de5659e3d1af78aeb78bfffc4400f4e366710efe4d48")
     assert "SignedHeaders=content-type;host;x-amz-date;x-amz-target," in plain["authorization"]
     assert plain["x-amz-date"] == "20261205T143007Z"
-    fake_session_token = "IQoJb3JpZ2luX2VjEXAMPLETOKEN=="
+    fake_session_token = "fake-session-token"
     held = cost.sign(
         cost.Credentials("AKIDEXAMPLE", FAKE_AWS_SECRET, fake_session_token),
         service="ce", region="us-east-1", host=cost.HOST,
         target=cost.TARGET, payload=body, now=NOW,
     )  # fmt: skip
-    assert held["authorization"].endswith("Signature=94ae968f170baf56eee93d032b976f76b3fec5e69c1c988ff4bffd9403c5796d")
+    assert held["authorization"].endswith("Signature=3383ad00639607d3639bbf0981d883ff0c131d545aafb3b6af1420d59444ed31")
     assert held["x-amz-security-token"] == fake_session_token and "x-amz-security-token" in held["authorization"]
 
 
