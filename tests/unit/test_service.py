@@ -2015,6 +2015,17 @@ def test_the_app_section_names_permissions_the_service_may_write_and_nothing_tha
         parse_config(base % "token_permissions: {contents: admin}")
 
 
+def test_an_empty_permission_map_is_refused_and_not_read_as_every_permission() -> None:
+    """GitHub reads an absent `permissions` as everything the installation holds: `{}` forwarded as nothing is that."""
+    base = CONFIG.replace(
+        'app: {id: "123", key_file: /run/key.pem, login: "autopilot-poc[bot]"}',
+        'app: {id: "123", key_file: /run/key.pem, login: "autopilot-poc[bot]", %s}',
+    )
+    with pytest.raises(ConfigError, match="at least one permission"):
+        parse_config(base % "token_permissions: {}")
+    assert parse_config(base % "token_permissions: null").app.token_permissions is None
+
+
 # --- the reconciler: evidence, fallbacks, one commit, one dispatch, one verdict ---------------------------------
 
 
@@ -2153,3 +2164,12 @@ def test_a_closed_pull_request_of_the_commit_and_the_pull_request_itself_do_not_
     api.sharing = [closed, itself]  # type: ignore[attr-defined]
     plan = look(api, with_jira, action=Action.ALREADY_PASSED)
     assert checks_of(plan)["Jira reference"][:2] == ("completed", "success")
+
+
+def test_the_token_source_refuses_an_empty_permission_map_too() -> None:
+    from osac_ci.service.auth import AppTokens
+
+    with pytest.raises(ValueError, match="at least one permission"):
+        AppTokens("123", Path("/run/key.pem"), permissions={})
+    AppTokens("123", Path("/run/key.pem"), permissions=None)  # left out: the installation's own, as before
+    AppTokens("123", Path("/run/key.pem"), permissions={"checks": "write"})

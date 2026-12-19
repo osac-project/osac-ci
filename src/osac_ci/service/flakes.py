@@ -46,6 +46,7 @@ class Seen:
     attempt: int
     conclusion: str
     step: str
+    repo: str = ""  # the repository the job ran in: one index serves them all, and a name is not unique across them
 
 
 @dataclass(frozen=True)
@@ -81,9 +82,10 @@ class JobIndex:
                 del self._by_name[name]
         self._count = sum(len(rows) for rows in self._by_name.values())
 
-    def of(self, name: str, since: float) -> list[Seen]:
+    def of(self, name: str, since: float, repo: str = "") -> list[Seen]:
+        """The jobs of this name since ``since``, of this repository (all of them when none is named)."""
         with self._lock:
-            return [s for s in self._by_name.get(name, ()) if s.at >= since]
+            return [s for s in self._by_name.get(name, ()) if s.at >= since and (not repo or s.repo == repo)]
 
     def prune(self, now: float) -> None:
         limit = now - KEPT_DAYS * 86400
@@ -112,9 +114,12 @@ def judge(
     min_runs: int,
     other_prs: int,
     broken_prs: int,
+    repo: str = "",
 ) -> Verdict:
-    """The verdict on a job that failed, with the signals behind it."""
-    rows = [s for s in index.of(name, now - window_days * 86400) if s.conclusion == "success" or s.conclusion in FAIL]
+    """The verdict on a job that failed, with the signals behind it, from the same job in the same repository."""
+    rows = [
+        s for s in index.of(name, now - window_days * 86400, repo) if s.conclusion == "success" or s.conclusion in FAIL
+    ]
     failed_same = [s for s in rows if s.conclusion in FAIL and (not step or not s.step or s.step == step)]
     failed_prs, passed_prs = _prs(failed_same, pr), _prs((s for s in rows if s.conclusion == "success"), pr)
     why: list[str] = []
@@ -138,11 +143,13 @@ def judge(
     return Verdict(name, RELATED, tuple(why))
 
 
-def recovered(index: JobIndex, *, name: str, sha: str, attempt: int, now: float, window_days: int) -> Verdict | None:
+def recovered(
+    index: JobIndex, *, name: str, sha: str, attempt: int, now: float, window_days: int, repo: str = ""
+) -> Verdict | None:
     """A job that passed on a later attempt of a commit it failed on: the strongest sign of a flake."""
     failures = [
         s
-        for s in index.of(name, now - window_days * 86400)
+        for s in index.of(name, now - window_days * 86400, repo)
         if s.sha == sha and s.conclusion in FAIL and s.attempt < attempt
     ]
     if not failures:

@@ -24,7 +24,7 @@ SHA = sha_of(1)
 
 def seen(pr: int | None, conclusion: str, *, name: str = "unit", step: str = "", ago_days: float = 1.0,
          attempt: int = 1, sha: str | None = None) -> Seen:  # fmt: skip
-    return Seen(NOW - ago_days * DAY, pr, sha or sha_of(pr or 0), name, attempt, conclusion, step)
+    return Seen(NOW - ago_days * DAY, pr, sha or sha_of(pr or 0), name, attempt, conclusion, step, "o/r")
 
 
 def index(*rows: Seen) -> flakes.JobIndex:
@@ -278,3 +278,43 @@ def test_what_is_older_than_the_index_keeps_is_not_read_back_into_it(tmp_path: P
     h = History(sink, clock=lambda: 1_796_300_000.0)  # 2026-12-03
     h.load("o/r")
     assert [s.pr for s in h.index.of("unit", 0)] == [4]
+
+
+# --- one index serves every repository, and a job name is not unique across them -------------------
+
+
+def of_repo(rows: list[Seen], repo: str) -> list[Seen]:
+    from dataclasses import replace
+
+    return [replace(row, repo=repo) for row in rows]
+
+
+def test_the_runs_of_a_job_of_another_repository_are_not_evidence() -> None:
+    elsewhere = of_repo([seen(10 + i, "failure", step="Run tests") for i in range(3)] + passes(6), "o/other")
+    mine = of_repo(passes(6, first=200), "o/r")
+    idx = index(*elsewhere, *mine)
+    assert judge(idx, step="Run tests").verdict == flakes.FLAKE, "unscoped: the other repository's failures count"
+    scoped = judge(idx, step="Run tests", repo="o/r")
+    assert scoped.verdict == flakes.RELATED, "scoped: nothing failed it here"
+    assert "passed on 6 other pull request" in scoped.text()
+    assert judge(idx, step="Run tests", repo="o/other").verdict == flakes.FLAKE
+
+
+def test_a_job_that_passed_on_a_re_run_is_only_found_in_the_repository_it_ran_in() -> None:
+    sha = sha_of(5)
+    rows = of_repo([seen(5, "failure", attempt=1, sha=sha, step="Run tests")], "o/other")
+    idx = index(*rows)
+    args = {"name": "unit", "sha": sha, "attempt": 2, "now": NOW, "window_days": 7}
+    assert flakes.recovered(idx, repo="o/r", **args) is None
+    assert flakes.recovered(idx, repo="o/other", **args) is not None
+
+
+def test_the_index_keeps_the_repository_of_the_record_it_was_built_from() -> None:
+    from osac_ci.service.history import History
+
+    record = {"ts": "2026-12-03T10:00:00Z", "repo": "o/a", "pr": 4, "sha": SHA, "kind": "job", "key": "job:1:1",
+              "data": {"name": "unit", "attempt": 1, "conclusion": "failure", "failed_step": "Run"}}  # fmt: skip
+    history = History.__new__(History)
+    history.index = flakes.JobIndex()  # type: ignore[attr-defined]
+    history._index(record)  # noqa: SLF001
+    assert [s.repo for s in history.index.of("unit", 0.0)] == ["o/a"]  # type: ignore[attr-defined]

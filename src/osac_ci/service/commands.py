@@ -31,7 +31,9 @@ from dataclasses import dataclass
 from osac_ci.service.panel import md
 
 HANDLE = "@ci-autopilot"
-_LINE = re.compile(r"^\s*@ci-autopilot(?![\w-])[ \t]*(?P<word>[A-Za-z-]*)[ \t]*(?P<args>.*)$", re.IGNORECASE)
+# The command is the whole first word after the handle (up to a space), so `retest2` is a word of its own and not
+# `retest` with the argument `2`; what follows the space is the argument.
+_LINE = re.compile(r"^\s*@ci-autopilot(?![\w-])[ \t]*(?P<word>\S*)[ \t]*(?P<args>.*)$", re.IGNORECASE)
 WORDS = {"help": "help", "status": "status", "why": "status", "flake": "flake", "retest": "retest"}
 NAMES = ("help", "status", "flake", "retest", "unknown")  # what the numbers are counted by
 RESULTS = ("answered", "ignored", "failed")
@@ -65,7 +67,7 @@ def parse(body: str) -> Command | None:
         if not word:
             return Command("help")
         name = WORDS.get(word)
-        return Command(name, args, word) if name else Command("unknown", "", word[:30])
+        return Command(name, args, word) if name else Command("unknown", "", _CONTROL.sub("", word)[:30])
     return None
 
 

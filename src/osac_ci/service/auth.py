@@ -83,6 +83,8 @@ class AppTokens:
         if not app_id.isdigit():
             raise ValueError("the app id is a number")
         self._app_id, self._key, self._now, self._sign, self._http = app_id, key_path, now, sign, http
+        if permissions is not None and not permissions:
+            raise ValueError("permissions names at least one permission, or is None: an empty map asks for them all")
         self._permissions, self._one_repository = dict(permissions) if permissions else None, one_repository
         self._tokens: dict[str, tuple[str, float]] = {}
         self._lock = threading.Lock()

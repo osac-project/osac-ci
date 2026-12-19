@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from osac_ci.github.api import Response
+from osac_ci.github.api import GitHubError, Response
 from osac_ci.policy import Flakes
 from osac_ci.service import commands as c
 from osac_ci.service import server
@@ -152,6 +152,10 @@ class Gh:
         self.posts: list[tuple[str, str]] = []
         self.reruns: list[int] = []
         self.rerun_status = 201
+        self.rerun_statuses: list[int] = []  # one for each request, in turn, before the one above
+        self.rerun_raises_at: int | None = None  # the request (counted from 1) that fails as a dropped connection does
+        self.post_failures = 0  # replies that GitHub refuses before it takes one
+        self.existing: list[dict[str, Any]] = []  # comments on the pull request that are not answers of this run
 
     def say(self, ident: int, body: str, **kw: Any) -> int:
         self.comments[ident] = {
@@ -166,12 +170,20 @@ class Gh:
         if method == "GET" and path.startswith(f"{base}/issues/comments/"):
             found = self.comments.get(int(path.rsplit("/", 1)[1]))
             return Response(200, found, {}) if found else Response(404, {}, {})
+        if method == "GET" and path == f"{base}/issues/7/comments":
+            answers = [{"user": {"login": BOT}, "body": text} for _, text in self.posts]
+            return Response(200, [*self.existing, *answers], {})
         if method == "POST" and path.startswith(base) and path.endswith("/comments"):
+            if self.post_failures > 0:
+                self.post_failures -= 1
+                return Response(502, {}, {})
             self.posts.append((path, body["body"]))
             return Response(201, {"id": 900 + len(self.posts)}, {})
         if method == "POST" and path.startswith(base) and path.endswith("/rerun"):
             self.reruns.append(int(path.split("/")[-2]))
-            return Response(self.rerun_status, {}, {})
+            if self.rerun_raises_at == len(self.reruns):
+                raise ConnectionResetError("reset by peer")
+            return Response(self.rerun_statuses.pop(0) if self.rerun_statuses else self.rerun_status, {}, {})
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -357,8 +369,8 @@ def seeded(service: server.Service) -> None:
     assert service.history is not None
     service.history.load("o/r")
     for pr in (1, 2, 3):
-        service.history.index.add(Seen(time.time(), pr, f"{pr:040x}", "unit tests", 1, "failure", "Run"))
-        service.history.index.add(Seen(time.time(), pr + 10, f"{pr + 10:040x}", "unit tests", 1, "success", ""))
+        service.history.index.add(Seen(time.time(), pr, f"{pr:040x}", "unit tests", 1, "failure", "Run", "o/r"))
+        service.history.index.add(Seen(time.time(), pr + 10, f"{pr + 10:040x}", "unit tests", 1, "success", "", "o/r"))
 
 
 def test_flake_judges_the_failed_jobs_from_the_history_of_the_same_job(tmp_path: Path) -> None:
@@ -467,3 +479,180 @@ def test_an_answer_that_is_the_list_has_no_footer_pointing_at_the_list() -> None
     assert "Answer to" not in c.answer(1, "dev", c.unknown("x"), c.Command("unknown", "", "x"))
     other = c.answer(1, "dev", "text", c.Command("status", "", "why"))
     assert other.endswith("<sub>Answer to `@ci-autopilot why`. Other commands: ``@ci-autopilot help``.</sub>")
+
+
+@pytest.mark.parametrize(
+    "body", ["@ci-autopilot retest2", "@ci-autopilot retest2 foo", "@ci-autopilot status-all", "@ci-autopilot help:me"]
+)
+def test_a_word_stuck_to_more_is_a_word_of_its_own_and_is_not_run(body: str) -> None:
+    """`retest2` is not `retest` with the argument `2`: it would have asked GitHub to re-run a job named 2."""
+    found = c.parse(body)
+    assert found is not None and found.name == "unknown" and found.args == ""
+
+
+def test_a_command_word_with_a_space_before_its_argument_is_still_the_command() -> None:
+    assert c.parse("@ci-autopilot retest 2") == c.Command("retest", "2", "retest")
+    assert c.parse("@ci-autopilot retest\t2") == c.Command("retest", "2", "retest")
+    assert c.parse("@ci-autopilot RETEST unit") == c.Command("retest", "unit", "retest")
+
+
+def test_the_word_that_is_not_known_is_cut_and_has_no_control_characters() -> None:
+    found = c.parse("@ci-autopilot a\x01b" + "z" * 100)
+    assert found is not None and found.name == "unknown" and "\x01" not in found.word and len(found.word) == 30
+
+
+# --- a command that fails, a reply that is lost, a re-run whose answer is not known ------------------------
+
+NO_HISTORY = CONFIG.replace("history: {path: %s}\n", "")
+
+
+class Failing:
+    """Policies that cannot be read: GitHub failing to answer."""
+
+    flakes = None
+
+    def get(self, *_args: Any) -> Any:
+        raise GitHubError(502, "GET policy")
+
+
+def test_a_failed_command_is_counted_under_the_command_that_was_asked_and_tried_three_times(tmp_path: Path) -> None:
+    gh = Gh()
+    service = start(tmp_path, gh, plan())
+    service._policies = Failing()  # type: ignore[assignment]  # noqa: SLF001
+    gh.say(1, "@ci-autopilot status")
+    for attempt in (1, 2):
+        service.handle(("cmd", "o/r", 1))
+        assert service.commands[("status", "failed")] == 0, "not counted while a try is left"
+        assert service.dirty.pending() == 1, f"try {attempt + 1} is queued"
+    service.handle(("cmd", "o/r", 1))
+    assert service.commands[("status", "failed")] == 1 and service.commands[("unknown", "failed")] == 0
+    errors = said(service, "command-error")
+    assert [(e["attempt"], e["retry"]) for e in errors] == [(1, True), (2, True), (3, False)]
+    assert gh.posts == []
+
+
+def test_a_reply_that_was_refused_is_posted_by_the_next_try_and_the_reruns_are_not_made_again(tmp_path: Path) -> None:
+    gh = Gh()
+    service = start(tmp_path, gh, plan(FAILED))
+    gh.say(1, "@ci-autopilot retest")
+    gh.post_failures = 1
+    service.handle(("cmd", "o/r", 1))
+    assert gh.reruns == [1] and gh.posts == [], "the job was started, the reply was refused"
+    service.handle(("cmd", "o/r", 1))  # the try that was queued
+    assert gh.reruns == [1], "the same re-run is not asked for twice"
+    assert len(gh.posts) == 1 and "Running again" in gh.posts[0][1]
+    assert service.commands[("retest", "answered")] == 1 and service.commands[("retest", "failed")] == 0
+    assert service._retests[("o/r", SHA)] == 1  # noqa: SLF001 - one use of the commit's two
+
+
+def test_a_comment_the_app_already_answered_is_not_answered_again_after_a_restart_with_no_history(
+    tmp_path: Path,
+) -> None:
+    gh = Gh()
+    first = start(tmp_path, gh, plan(), config=NO_HISTORY)
+    ask(first, gh, "@ci-autopilot help", 1)
+    assert len(gh.posts) == 1
+    restarted = start(tmp_path, gh, plan(), config=NO_HISTORY)  # nothing durable but the comment itself
+    restarted.handle(("cmd", "o/r", 1))
+    assert len(gh.posts) == 1, "the marker of the reply is on the pull request"
+    assert restarted.commands[("help", "ignored")] == 1
+
+
+def test_a_marker_in_a_comment_of_someone_else_does_not_count_as_an_answer(tmp_path: Path) -> None:
+    gh = Gh()
+    gh.existing = [{"user": {"login": "dev"}, "body": "<!-- autopilot:answer:1 -->\nquoted"}]
+    service = start(tmp_path, gh, plan(), config=NO_HISTORY)
+    ask(service, gh, "@ci-autopilot help", 1)
+    assert len(gh.posts) == 1
+
+
+def test_a_re_run_whose_answer_is_not_known_is_said_and_not_asked_for_again(tmp_path: Path) -> None:
+    three = (job(1, "unit a", "failure"), job(2, "unit b", "failure"), job(3, "unit c", "failure"))
+    gh = Gh()
+    gh.rerun_raises_at = 2
+    service = start(tmp_path, gh, plan(three))
+    ask(service, gh, "@ci-autopilot retest")
+    assert gh.reruns == [1, 2], "the first was asked, the second dropped, the third not tried"
+    text = gh.posts[0][1]
+    assert "unit a" in text and "may have started" in text and "not tried after the error" in text
+    assert service._retests[("o/r", SHA)] == 1, "the use counts: a job may be running"  # noqa: SLF001
+
+
+def test_a_commit_does_not_lose_a_re_run_to_commands_that_github_refused_for_every_job(tmp_path: Path) -> None:
+    gh = Gh()
+    gh.rerun_status = 403
+    service = start(tmp_path, gh, plan(FAILED))
+    for n in (1, 2, 3):
+        ask(service, gh, "@ci-autopilot retest", n)
+    assert gh.reruns == [1, 1, 1], "every command was tried: the limit was never reached"
+    assert all("2 more re-runs of this commit allowed" in post[1] for post in gh.posts), (
+        "no use of the commit was spent"
+    )
+    gh.rerun_status = 201
+    ask(service, gh, "@ci-autopilot retest", 4)
+    assert gh.reruns[-1] == 1 and "Running again" in gh.posts[3][1]
+    assert service._retests[("o/r", SHA)] == 1  # noqa: SLF001
+
+
+def test_one_job_started_and_one_refused_keeps_the_use_of_the_commit(tmp_path: Path) -> None:
+    two = (job(1, "unit a", "failure"), job(2, "unit b", "failure"))
+    gh = Gh()
+    gh.rerun_statuses = [201, 403]
+    service = start(tmp_path, gh, plan(two))
+    ask(service, gh, "@ci-autopilot retest")
+    assert service._retests[("o/r", SHA)] == 1  # noqa: SLF001
+
+
+def test_a_comment_with_a_test_request_and_a_command_queues_both(tmp_path: Path) -> None:
+    gh = Gh()
+    service = start(tmp_path, gh, plan())
+    for ident, (body, expected) in enumerate(
+        (("/test alpha\n@ci-autopilot help", 2), ("@ci-autopilot help", 1), ("/test alpha", 1)), start=9
+    ):
+        issue = {"number": ident, "pull_request": {"url": "x"}}  # a pull request of its own for each comment
+        payload = json.dumps(event(ident, body, issue=issue)).encode()
+        signature = "sha256=" + hmac.new(b"s", payload, hashlib.sha256).hexdigest()
+        before = service.dirty.pending()
+        assert service.receive("issue_comment", f"d{expected}{len(body)}", payload, signature) == 202
+        assert service.dirty.pending() - before == expected, body
+
+
+def test_a_personal_token_is_refused_where_commands_are_on() -> None:
+    from osac_ci.service.config import ConfigError
+
+    on = parse_config(
+        CONFIG.replace("%s", "/tmp/h").replace(
+            "o/r: {commands: true, dry_run: false}", "o/r: {commands: true, dry_run: true}"
+        )
+    )
+    with pytest.raises(ConfigError, match="answer commands"):
+        server.check_token_allowed(on, "ghp_x")
+    server.check_token_allowed(on, "")
+    all_dry = parse_config(
+        CONFIG.replace("%s", "/tmp/h")
+        .replace("o/r: {commands: true, dry_run: false}", "o/r: {dry_run: true}")
+        .replace("o/watched: {commands: true}", "o/watched: {}")
+    )
+    server.check_token_allowed(all_dry, "ghp_x")  # a dry run without commands: as before
+
+
+def test_flake_does_not_count_the_failures_of_a_job_of_the_same_name_in_another_repository(tmp_path: Path) -> None:
+    gh = Gh()
+    service = start(tmp_path, gh, plan(FAILED), flakes=Flakes())
+    assert service.history is not None
+    service.history.load("o/r")
+    for pr in (1, 2, 3):  # the job of that name fails on three pull requests of another repository
+        service.history.index.add(Seen(time.time(), pr, f"{pr:040x}", "unit tests", 1, "failure", "Run", "o/other"))
+    for pr in range(11, 17):  # and passes on six of this one
+        service.history.index.add(Seen(time.time(), pr, f"{pr:040x}", "unit tests", 1, "success", "", "o/r"))
+    ask(service, gh, "@ci-autopilot flake")
+    text = gh.posts[0][1]
+    assert "Likely a flake" not in text and "other pull requests" in text, text
+
+
+def test_a_comment_with_only_a_command_is_not_also_reported_as_ignored(tmp_path: Path) -> None:
+    service = start(tmp_path, Gh(), plan())
+    payload = json.dumps(event(31, "@ci-autopilot help")).encode()
+    signature = "sha256=" + hmac.new(b"s", payload, hashlib.sha256).hexdigest()
+    assert service.receive("issue_comment", "d-cmd", payload, signature) == 202
+    assert said(service, "queued") and not said(service, "ignored")

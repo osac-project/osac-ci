@@ -54,6 +54,8 @@ from osac_ci.service.writer import Allowed, comment_body, put_comment
 
 MAX_BODY = 25 * 1024 * 1024  # GitHub caps a delivery at 25 MB
 DELIVERIES_KEPT = 10_000  # how many delivery ids are remembered to drop a delivery sent twice
+COMMAND_TRIES = 3  # a command that failed is tried this many times in all
+COMMAND_RETRY_SECONDS = 30.0  # the wait before the second try; the third waits twice as long
 LOOKUPS_KEPT = 5_000  # how many run and commit lookups are remembered (they never change, so one request is enough)
 BRANCH_KEPT = 600  # seconds a repository's default branch is remembered
 CATCH_UP_SECONDS = 600  # how often the merged pull requests are checked for one with no record
@@ -172,6 +174,8 @@ class Service:
         self.commands: Counter[tuple[str, str]] = Counter()  # answers by (command, result)
         self._answers = commands_mod.Limiter()
         self._answered: OrderedDict[str, None] = OrderedDict()  # comments answered in this process
+        self._command_tries: OrderedDict[str, int] = OrderedDict()  # tries made for a command that failed
+        self._replies: OrderedDict[str, tuple[int, str]] = OrderedDict()  # the answer made, until it is posted
         self._retests: dict[tuple[str, str], int] = {}  # re-runs made for a (repository, commit)
         self._quarantine_said: str | None = None  # the state of the list that was last said (a problem, or ""): once
         self.queue_failures: Counter[tuple[str, str]] = Counter()  # failed queue entries by (repository, kind of job)
@@ -409,16 +413,37 @@ class Service:
         self.commands[(name, result)] += 1
 
     def _command(self, repo: str, comment_id: int) -> None:
-        """Answer one comment that has a command (see commands.py). It never raises: a command is a convenience."""
-        name = "unknown"
+        """Answer one comment that has a command (see commands.py). It never raises: a command is a convenience. A
+        failure is counted under the command that was asked (``unknown`` only when it was not read yet), and tried
+        again twice, later: the rerun requests of a ``retest`` are never made twice, only the reply is."""
+        seen: list[str] = []
+        key = f"command:{comment_id}"
         try:
-            name, result = self._answer_command(repo, comment_id)
+            name, result = self._answer_command(repo, comment_id, seen)
         except Exception as exc:  # noqa: BLE001
-            self._say("command-error", repo=repo, comment=comment_id, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+            name = seen[0] if seen else "unknown"
+            with self._lock:
+                tries = self._command_tries.get(key, 0) + 1
+                self._command_tries[key] = tries
+                retry = tries < COMMAND_TRIES
+                if retry:
+                    self._answered.pop(key, None)  # the reservation of this try ends with it
+                while len(self._command_tries) > LOOKUPS_KEPT:
+                    self._command_tries.popitem(last=False)
+            self._say(
+                "command-error", repo=repo, comment=comment_id, error=f"{type(exc).__name__}: {str(exc)[:200]}",
+                attempt=tries, retry=retry,
+            )  # fmt: skip
+            if retry:
+                self._mark(("cmd", repo, comment_id), delay=COMMAND_RETRY_SECONDS * tries, background=True)
+                return
             result = "failed"
+        else:
+            with self._lock:
+                self._command_tries.pop(key, None)
         self._count_command(name, result)
 
-    def _answer_command(self, repo: str, comment_id: int) -> tuple[str, str]:
+    def _answer_command(self, repo: str, comment_id: int, seen: list[str]) -> tuple[str, str]:
         key = f"command:{comment_id}"
         with self._lock:
             if key in self._answered:
@@ -434,15 +459,27 @@ class Service:
         command = commands_mod.parse(str(comment.get("body") or ""))
         if command is None:
             return "unknown", "ignored"
+        seen.append(command.name)
         why = commands_mod.refusal(comment, self.config.app.login)
         number = _issue_number(comment)
         if why or number is None:
             self._say("command-ignored", repo=repo, comment=comment_id, reason=why or "not a pull request comment")
             return command.name, "ignored"
-        if not self._answers.allow(repo, number, self._now()):
-            self._say("command-ignored", repo=repo, comment=comment_id, pr=number, reason="too many answers")
-            return command.name, "ignored"
-        text = self._command_text(repo, number, command, client)
+        with self._lock:
+            ready = self._replies.get(key)
+        if ready is None:
+            if self._reply_exists(client, repo, number, comment_id):
+                return command.name, "ignored"  # a reply of the app is there already: a restart, or a lost response
+            if not self._answers.allow(repo, number, self._now()):
+                self._say("command-ignored", repo=repo, comment=comment_id, pr=number, reason="too many answers")
+                return command.name, "ignored"
+            text = self._command_text(repo, number, command, client)
+            with self._lock:  # kept until the reply is accepted: a try that follows only posts it
+                self._replies[key] = (number, text)
+                while len(self._replies) > LOOKUPS_KEPT:
+                    self._replies.popitem(last=False)
+        else:
+            number, text = ready
         writer = Allowed(client)
         posted = writer.request(
             "POST",
@@ -451,6 +488,8 @@ class Service:
         )
         if posted.status != 201:
             raise GitHubError(posted.status, "posting the answer")
+        with self._lock:
+            self._replies.pop(key, None)
         self._say(
             "command",
             repo=repo,
@@ -464,6 +503,23 @@ class Service:
                 repo, "command", number, "", key, {"command": command.name, "who": commands_mod.login_of(comment)}
             )
         return command.name, "answered"
+
+    def _reply_exists(self, client: Any, repo: str, number: int, comment_id: int) -> bool:
+        """Whether the app already answered this comment: its marker is in a comment of the app on the pull request.
+        The history says so across a restart only when it keeps observations; this reads the pull request itself, so
+        a redelivered comment is never answered twice, and neither is one whose reply was posted but not seen."""
+        marker = f"<!-- autopilot:answer:{comment_id} -->"
+        path = f"/repos/{check_repo(repo)}/issues/{number}/comments"
+        for item in paginate(client, path):
+            user = item.get("user") if isinstance(item, Mapping) else None
+            if (
+                isinstance(item, Mapping)
+                and isinstance(user, Mapping)
+                and user.get("login") == self.config.app.login
+                and marker in str(item.get("body") or "")
+            ):
+                return True
+        return False
 
     def _command_text(self, repo: str, number: int, command: Any, client: Any) -> str:
         if command.name == "help":
@@ -498,7 +554,7 @@ class Service:
         verdicts = [
             judge(self.history.index, name=n, step=last[n].failed_step, pr=plan.number, attempt=last[n].attempt,
                   now=now, window_days=cfg.window_days, infra_steps=cfg.infra_steps, min_runs=cfg.min_runs,
-                  other_prs=cfg.other_prs, broken_prs=cfg.broken_prs)
+                  other_prs=cfg.other_prs, broken_prs=cfg.broken_prs, repo=repo)
             for n in wanted
         ]  # fmt: skip
         return section(verdicts).strip()
@@ -526,14 +582,33 @@ class Service:
         writer = Allowed(client)
         started: list[str] = []
         refused: list[tuple[str, str]] = []
-        for name in wanted[: commands_mod.JOBS_PER_RETEST]:
-            answer = writer.request("POST", f"/repos/{check_repo(repo)}/actions/jobs/{mine[name].id}/rerun")
+        unknown = False  # a request whose outcome is not known: it may have started the job
+        for position, name in enumerate(wanted[: commands_mod.JOBS_PER_RETEST]):
+            try:
+                answer = writer.request("POST", f"/repos/{check_repo(repo)}/actions/jobs/{mine[name].id}/rerun")
+            except (OSError, GitHubError) as exc:
+                # Not retried, as it may have started: the jobs before it are reported as started, this one as not
+                # confirmed, and the ones that follow were not tried.
+                unknown = True
+                refused.append(
+                    (name, f"no answer from GitHub ({type(exc).__name__}): it may have started, look at the run")
+                )
+                refused.extend(
+                    (rest, "not tried after the error") for rest in wanted[position + 1 : commands_mod.JOBS_PER_RETEST]
+                )
+                break
             if answer.status in (200, 201):
                 started.append(name)
             else:
                 refused.append((name, f"GitHub answered {answer.status} (the run may still be going)"))
         for name in wanted[commands_mod.JOBS_PER_RETEST :]:
             refused.append((name, "more than the limit for one command"))
+        if not started and not unknown:
+            with (
+                self._lock
+            ):  # GitHub said no to every job: no run again was made, so it does not count against the commit
+                self._retests[(repo, plan.head_sha)] = max(self._retests.get((repo, plan.head_sha), 1) - 1, 0)
+            return commands_mod.retest(started, refused, commands_mod.RETESTS_PER_COMMIT - used)
         return commands_mod.retest(started, refused, commands_mod.RETESTS_PER_COMMIT - used - 1)
 
     def _capacity_failure(self, what: str, error: str) -> None:
@@ -681,10 +756,12 @@ class Service:
         if command_key is not None:
             self._mark(command_key, delay=0)
             self._say("queued", event=event, action="command", delivery=delivery, repo=command_key[1])
-            return 202
+        # A comment can hold a command and also a `/test` line: the command is queued above, and the comment is still
+        # read for the work of `/test` (a comment with only a command has none).
         target = target_of(event, payload, self.config.app.login)
         if target is None or target.repo not in self.config.repos:
-            self._say("ignored", event=event, action=payload.get("action"), delivery=delivery)
+            if command_key is None:
+                self._say("ignored", event=event, action=payload.get("action"), delivery=delivery)
             return 202
         self.mark(target, self.config.job_debounce_seconds if event in JOB_EVENTS else None)
         self._say("queued", event=event, action=payload.get("action"), delivery=delivery, repo=target.repo,
@@ -840,13 +917,14 @@ class Service:
         policy = self._policies.get(client, repo, settings.policy)
         started = self._now()
         plan = self._reconcile(client, repo, int(which), policy, settings, app_id=self.config.app.id)
-        with self._lock:
-            self._looked[(repo, int(which))] = Looked(started, plan.head_sha, settled(plan))
+        looked = Looked(started, plan.head_sha, settled(plan))
         self._note_merge(client, repo, int(which))
         plan, verdicts = self._with_flakes(repo, plan, policy.flakes)
         if self.config.is_dry(repo):
             self._say("plan", dry_run=True, **plan.as_dict())
             self._remember_look(repo, plan, (), verdicts)
+            with self._lock:
+                self._looked[(repo, int(which))] = looked
             return
         writer = Allowed(client)
         branch = self.default_branch(repo) if plan.start else ""
@@ -855,6 +933,10 @@ class Service:
             done = (*done, *self._comment(writer, repo, plan))
         self._say("applied", **plan.as_dict(), done=list(done))
         self._remember_look(repo, plan, done, verdicts)
+        # Recorded as looked at only once the writes were made: a look whose gate update failed must not be taken for
+        # done, or the sweep would leave the old result in place until the full one.
+        with self._lock:
+            self._looked[(repo, int(which))] = looked
 
     def _reserve_comment(self, writer: Allowed, repo: str, number: int, *, fresh: bool) -> None:
         """Make the panel comment now, with a short placeholder, so that it is the first comment of the pull request
@@ -906,10 +988,10 @@ class Service:
                     verdicts.append(judge(self.history.index, name=job.name, step=job.failed_step, pr=plan.number,
                                           attempt=job.attempt, now=now, window_days=cfg.window_days,
                                           infra_steps=cfg.infra_steps, min_runs=cfg.min_runs, other_prs=cfg.other_prs,
-                                          broken_prs=cfg.broken_prs))  # fmt: skip
+                                          broken_prs=cfg.broken_prs, repo=repo))  # fmt: skip
                 elif job.conclusion == "success":
                     found = recovered(self.history.index, name=job.name, sha=plan.head_sha, attempt=job.attempt,
-                                      now=now, window_days=cfg.window_days)  # fmt: skip
+                                      now=now, window_days=cfg.window_days, repo=repo)  # fmt: skip
                     if found is not None:
                         verdicts.append(found)
         except Exception as exc:  # noqa: BLE001 - a verdict is a view: its failure must not stop the look
@@ -971,11 +1053,11 @@ class Service:
         fields = ("gate", "ci", "e2e")
         if merge.verdict == "queue":
             for number in (merge.number, None):  # an entry is recorded with the pull request it is of, or with none
-                entry = {f: self.history.last_state("entry", number, merge.sha, f) for f in fields}
+                entry = {f: self.history.last_state(repo, "entry", number, merge.sha, f) for f in fields}
                 if any(entry.values()):
                     return {**{f: v for f, v in entry.items() if v}, "gate_of": "entry"}
             return {}
-        found = {f: self.history.last_state("pr", merge.number, merge.head, f) for f in fields}
+        found = {f: self.history.last_state(repo, "pr", merge.number, merge.head, f) for f in fields}
         return {field: value for field, value in found.items() if value}
 
     def _with_current_flow(self, client: Any, repo: str, merge: Merge, states: dict[str, str]) -> dict[str, str]:
@@ -1315,6 +1397,10 @@ def check_token_allowed(config: Config, token: str) -> None:
     """A person's token replaces the app's, so it may only be used where nothing is written: in every repository."""
     if token and not all(config.is_dry(r) for r in config.repos):
         raise ConfigError("a person's token is only for a dry run: the service acts as the app")
+    if token and any(settings.commands for settings in config.repos.values()):
+        raise ConfigError(
+            "a person's token does not answer commands: the answers would be comments in that person's name"
+        )
 
 
 def bot_from(config: Config) -> SlackBot | None:

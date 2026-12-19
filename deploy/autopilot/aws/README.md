@@ -41,7 +41,11 @@ job on other pull requests; `retest [job]` runs the failed jobs of the CI run ag
 repository that is `dry_run`, never the E2E suites). `@autopilot` is not the handle: it is another person's account on
 GitHub. Only `OWNER` and `MEMBER` are answered; a stranger, a bot and the service's own comments get nothing. The comment is
 read again from GitHub when the command is carried out, nothing in it is run, each comment is answered once (also after a
-restart) and a pull request gets at most six answers in ten minutes. The log has `command` and `command-ignored`;
+restart: the service looks for its own reply on the pull request) and a pull request gets at most six answers in ten
+minutes. The command is the whole first word (`retest2` is not `retest`). A command that fails is tried again twice, 30 and
+60 seconds later; a re-run that was asked for is never asked twice, only a reply that GitHub refused is posted again, and a
+re-run that GitHub refused for every job does not count against the commit. A person's token (a local trial) does not
+answer commands. The log has `command`, `command-ignored` and `command-error`;
 `autopilot_commands_total{command,result}` counts them. It needs the `issues: write` and `actions: write` the app has.
 
 **Tokens limited to what the service uses** (optional, recommended): by default a token of the service carries

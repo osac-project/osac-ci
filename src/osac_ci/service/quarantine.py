@@ -59,7 +59,7 @@ def check_groups(groups: Mapping[str, Sequence[str]]) -> None:
     reserved ``other``, or one owner name claimed by two groups."""
     claimed: dict[str, str] = {}
     for name, aliases in groups.items():
-        if not GROUP_NAME.match(name) or name == OTHER:
+        if not GROUP_NAME.fullmatch(name) or name == OTHER:
             raise ValueError(f"group {name!r} must be a lower case label (letters, digits, -), and not {OTHER!r}")
         for owner in (name, *aliases):
             if claimed.setdefault(_key(owner), name) != name:
@@ -123,7 +123,7 @@ def parse(text: str) -> tuple[Entry, ...]:
         missing = [key for key in REQUIRED if not item.get(key)]
         if missing:
             raise QuarantineError(f"{where} is missing: {', '.join(missing)}")
-        if not TICKET.match(str(item["ticket"])):
+        if not TICKET.fullmatch(str(item["ticket"])):
             raise QuarantineError(f"{where} ticket must look like OSAC-1234")
         since = item["since"]
         if isinstance(since, str):

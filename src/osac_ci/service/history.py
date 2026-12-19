@@ -128,6 +128,9 @@ class History:
         self._lock = threading.Lock()
         self._keys: OrderedDict[str, None] = OrderedDict()
         self._last: OrderedDict[str, str] = OrderedDict()
+        self._pending: set[str] = (
+            set()
+        )  # job keys of a write that is in flight: a duplicate waits, a failure frees them
         self._loaded: set[str] = set()
         self.index = JobIndex()  # the jobs that ended in the last days, for the flake verdicts
         self.merge_log = MergeLog()  # the merges of the last month, for the numbers of /metrics
@@ -159,7 +162,13 @@ class History:
             elif record.get("kind") == "state":
                 data = record.get("data")
                 if isinstance(data, Mapping):
-                    self._last[str(record.get("key"))] = str(data.get("to"))
+                    # Built from the record's own fields, not read from its stored key: a record of an older form (a key
+                    # without the repository) is then still found, and two repositories never share a state.
+                    key = _state_key(
+                        str(record.get("repo") or ""), str(data.get("scope")), record.get("pr"), str(record.get("sha")),
+                        str(data.get("field")),
+                    )  # fmt: skip
+                    self._last[key] = str(data.get("to"))
             for held in (self._keys, self._last):
                 while len(held) > KEPT:
                     held.popitem(last=False)
@@ -193,15 +202,16 @@ class History:
         pr = record.get("pr")
         self.index.add(
             Seen(at, pr if isinstance(pr, int) else None, str(record.get("sha") or ""), str(data.get("name") or ""),
-                 int(data.get("attempt") or 1), str(data.get("conclusion") or ""), str(data.get("failed_step") or ""))
+                 int(data.get("attempt") or 1), str(data.get("conclusion") or ""), str(data.get("failed_step") or ""),
+                 str(record.get("repo") or ""))
         )  # fmt: skip
 
     # --- records ----------------------------------------------------------------------------------------------------
 
-    def last_state(self, scope: str, pr: int | None, sha: str, field: str) -> str:
-        """The last value recorded for a state of a pull request at a commit ("" when there is none)."""
+    def last_state(self, repo: str, scope: str, pr: int | None, sha: str, field: str) -> str:
+        """The last value recorded for a state of a pull request of a repository at a commit ("" when there is none)."""
         with self._lock:
-            return self._last.get(f"state:{scope}:{pr}:{sha}:{field}", "")
+            return self._last.get(_state_key(repo, scope, pr, sha, field), "")
 
     def has(self, repo: str, key: str) -> bool:
         """Whether a record with this key is there (written now or read back after a start)."""
@@ -260,7 +270,7 @@ class History:
         if scope != "entry" or states.get("present", ("yes", ""))[0] != "no":
             return False
         with self._lock:
-            return self._last.get(f"state:{scope}:{pr}:{sha}:present") != "yes"
+            return self._last.get(_state_key(repo, scope, pr, sha, "present")) != "yes"
 
     def look(
         self,
@@ -278,13 +288,15 @@ class History:
         action by its first word. Returns how many records were written."""
         self.load(repo)
         records: list[dict[str, Any]] = []
+        reserved: list[str] = []
         if "jobs" in self._kinds:
             for job in ended:
                 key = f"job:{job.id}:{job.attempt}"
                 with self._lock:
-                    if key in self._keys:
+                    if key in self._keys or key in self._pending:
                         continue
-                    self._keys[key] = None
+                    self._pending.add(key)
+                    reserved.append(key)
                 started, finished = _epoch(job.started_at), _epoch(job.completed_at)
                 records.append(
                     self._record(
@@ -311,7 +323,7 @@ class History:
                 )
         if "states" in self._kinds and not self._never_in_the_queue(repo, scope, pr, sha, states):
             for field, (value, why) in states.items():
-                key = f"state:{scope}:{pr}:{sha}:{field}"
+                key = _state_key(repo, scope, pr, sha, field)
                 with self._lock:
                     before = self._last.get(key)
                 if before == value:
@@ -323,7 +335,19 @@ class History:
                 first = what.split(" ", 1)[0]
                 did = {"scope": scope, "what": what, "why": (reasons or {}).get(first, "")}
                 records.append(self._record(repo, "action", f"action:{scope}:{pr}:{sha}", pr, sha, did))
-        return self._write(repo, records)
+        try:
+            return self._write(repo, records)
+        finally:
+            # A job is committed (in ``_keys``) only by a write that succeeded: a write that failed frees its jobs, so
+            # that the next look records them once the file system is back.
+            with self._lock:
+                self._pending.difference_update(reserved)
+
+
+def _state_key(repo: str, scope: str, pr: int | None, sha: str, field: str) -> str:
+    """The key of a state: a pull request number and a commit are only unique within a repository, and one history
+    serves them all."""
+    return f"state:{repo}:{scope}:{pr}:{sha}:{field}"
 
 
 def _epoch(value: str) -> float | None:

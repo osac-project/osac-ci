@@ -381,3 +381,69 @@ def test_a_history_directory_that_cannot_be_read_is_said_at_start_and_does_not_s
     world.service.history.load = broken  # type: ignore[method-assign]
     world.service.preload_history()
     assert any(s["kind"] == "history-error" and "input/output error" in s["error"] for s in world.said)
+
+
+# a write that fails, and two repositories in one history ---------------------------------------------------
+
+
+class FailingOnce:
+    """A sink whose first append fails as a full or missing file system does, then works."""
+
+    def __init__(self, inner: FileSink) -> None:
+        self.inner, self.failures = inner, 1
+
+    def append(self, repo: str, at: float, lines: list[str]) -> None:
+        if self.failures:
+            self.failures -= 1
+            raise OSError("no space left on device")
+        self.inner.append(repo, at, lines)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+def test_a_job_whose_write_failed_is_recorded_by_the_next_look_once_the_file_system_is_back(tmp_path: Path) -> None:
+    said: list[Any] = []
+    sink: Any = FailingOnce(FileSink(tmp_path))
+    h = History(sink, history.KINDS, lambda: NOW, lambda kind, **f: said.append((kind, f)))
+    assert h.look(REPO, "pr", 7, SHA, {}, [job(1)]) == 0
+    assert any(kind == "history-error" for kind, _ in said) and records(tmp_path) == []
+    assert h.look(REPO, "pr", 7, SHA, {}, [job(1)]) == 1, "the failed reservation was released"
+    assert h.look(REPO, "pr", 7, SHA, {}, [job(1)]) == 0, "and once written it is not written again"
+    assert [r["data"]["job"] for r in records(tmp_path)] == [1]
+
+
+def test_a_job_that_is_being_written_is_not_written_twice_by_a_look_at_the_same_time(tmp_path: Path) -> None:
+    h = make(tmp_path)
+    key = f"job:{job(1).id}:{job(1).attempt}"
+    h._pending.add(key)  # noqa: SLF001 - another look has reserved it and is writing
+    assert h.look(REPO, "pr", 7, SHA, {}, [job(1)]) == 0
+    h._pending.discard(key)  # noqa: SLF001
+    assert h.look(REPO, "pr", 7, SHA, {}, [job(1)]) == 1
+
+
+def test_two_repositories_with_the_same_pull_request_and_commit_keep_their_states_apart(tmp_path: Path) -> None:
+    h = make(tmp_path)
+    assert h.look("o/a", "pr", 7, SHA, {"gate": ("failed", "ci")}) == 1
+    assert h.look("o/b", "pr", 7, SHA, {"gate": ("passed", "ok")}) == 1, "not taken for a repeat of the other's"
+    assert (h.last_state("o/a", "pr", 7, SHA, "gate"), h.last_state("o/b", "pr", 7, SHA, "gate")) == (
+        "failed",
+        "passed",
+    )
+    assert h.look("o/a", "pr", 7, SHA, {"gate": ("failed", "ci")}) == 0, "and a repeat in the same repository still is"
+    restarted = make(tmp_path)
+    restarted.load("o/a")
+    restarted.load("o/b")
+    assert restarted.last_state("o/a", "pr", 7, SHA, "gate") == "failed"
+    assert restarted.last_state("o/b", "pr", 7, SHA, "gate") == "passed"
+    assert restarted.last_state("o/c", "pr", 7, SHA, "gate") == ""
+
+
+def test_a_record_of_the_older_form_with_a_key_without_the_repository_is_still_read_back(tmp_path: Path) -> None:
+    h = make(tmp_path)
+    data = {"scope": "pr", "field": "gate", "from": None, "to": "failed", "why": "x"}
+    old = {"v": 1, "ts": "2026-12-03T10:00:00Z", "repo": "o/a", "pr": 7, "sha": SHA, "kind": "state",
+           "key": f"state:pr:7:{SHA}:gate", "data": data}  # fmt: skip
+    h._remember(old)  # noqa: SLF001
+    assert h.last_state("o/a", "pr", 7, SHA, "gate") == "failed"
+    assert h.last_state("o/b", "pr", 7, SHA, "gate") == ""

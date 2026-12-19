@@ -406,3 +406,13 @@ def test_the_configured_groups_replace_the_default_and_must_be_distinct() -> Non
     with pytest.raises(ConfigError, match="claimed by groups"):
         parse_config(CONFIG.replace("old_days: 10", "old_days: 10, groups: {a: [x], b: [X]}"))
     assert parse_config(CONFIG).quarantine is not None and parse_config(CONFIG).quarantine.groups is None  # type: ignore[union-attr]
+
+
+def test_a_name_or_a_ticket_with_a_newline_at_the_end_is_not_a_match() -> None:
+    """`$` matches before a final newline: the name goes into a label of /metrics unescaped, and breaks it."""
+    for name in ("core\n", "core\n\n", "a b"):
+        with pytest.raises(ValueError, match="lower case label"):
+            q.check_groups({name: []})
+    with pytest.raises(q.QuarantineError, match="OSAC-1234"):
+        q.parse(entry(ticket='"OSAC-1\\n"'))
+    q.check_groups({"core": []})

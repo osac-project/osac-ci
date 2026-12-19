@@ -48,6 +48,10 @@ class App(_Strict):
     def _only_what_it_may_write(
         cls, value: dict[str, Literal["read", "write"]] | None
     ) -> dict[str, Literal["read", "write"]] | None:
+        if value is not None and not value:
+            # GitHub reads an absent permissions field as the installation's own, everything the app holds: an
+            # empty map would be forwarded as nothing, which is that.
+            raise ValueError("token_permissions names at least one permission, or is left out")
         for name, level in (value or {}).items():
             if not re.fullmatch(r"[a-z_]+", name):
                 raise ValueError(f"not a permission name: {name!r}")

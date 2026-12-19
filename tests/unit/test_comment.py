@@ -417,3 +417,19 @@ def test_an_entry_look_in_a_watched_repository_writes_nothing() -> None:
     world.service._apply_entry = lambda *a, **k: called.append("apply") or ()  # type: ignore[func-returns-value]
     world.service._entry("o/r", "a" * 40)
     assert called == [] and any(s["kind"] == "entry-plan" for s in world.said)
+
+
+def test_a_look_whose_writes_failed_is_not_recorded_as_looked_at_so_the_sweep_makes_it_again() -> None:
+    world, _, _ = comment_world()
+    working = world.service._apply
+
+    def refused(*_a: Any, **_k: Any) -> tuple[str, ...]:
+        raise GitHubError(502, "writing the gate")
+
+    world.service._apply = refused  # type: ignore[method-assign]
+    with pytest.raises(GitHubError):
+        world.service.handle(("pr", "o/r", 4))
+    assert ("o/r", 4) not in world.service._looked, "a failed gate update must not look settled"
+    world.service._apply = working  # type: ignore[method-assign]
+    world.service.handle(("pr", "o/r", 4))
+    assert ("o/r", 4) in world.service._looked
