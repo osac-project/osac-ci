@@ -137,6 +137,19 @@ def test_a_gateway_error_is_tried_again_and_the_last_one_is_returned_when_it_sta
     assert _client(opener, []).request("GET", "/x").status == 200
 
 
+def test_a_500_on_a_read_is_tried_again_like_a_gateway_error() -> None:
+    """GitHub answers a read with 500 now and then (the check runs of a commit, a workflow run) and the next try is
+    fine: one of them used to fail the whole look of a pull request."""
+    opener, seen = _flaky(500, "ok")
+    waits: list[float] = []
+    assert _client(opener, waits).request("GET", "/x").status == 200
+    assert len(seen) == 2 and waits == [1.0]
+    opener, seen = _flaky(500, 500, 500)
+    assert _client(opener, []).request("GET", "/x").status == 500 and len(seen) == 3, "the last one is returned"
+    opener, seen = _flaky(500, "ok")
+    assert _client(opener, []).request("POST", "/x", body={}).status == 500 and len(seen) == 1, "never a write"
+
+
 class _Cut(_Raw):
     """An answer whose body is cut short: the status is fine, the read is not."""
 
@@ -178,8 +191,8 @@ def test_a_write_whose_answer_is_cut_short_still_makes_one_attempt() -> None:
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 429, 500])
-def test_an_answer_that_is_not_a_gateway_error_is_never_tried_again(status: int) -> None:
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 429])
+def test_an_answer_that_is_not_a_server_error_is_never_tried_again(status: int) -> None:
     opener, seen = _flaky(status, "ok")
     waits: list[float] = []
     assert _client(opener, waits).request("GET", "/x").status == status
