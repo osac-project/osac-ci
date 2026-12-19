@@ -1,0 +1,21 @@
+# The service's configuration (proof of concept): ~/service/config.yml of the `autopilot` user, mounted at /config.
+listen: {host: 0.0.0.0, port: 8086}  # inside the container; the host publishes it on 127.0.0.1:18086 only
+webhook_secret_file: /secrets/webhook-secret
+app: {id: "6019425", key_file: /secrets/app-key.pem, login: "ci-autopilot[bot]"}
+# Ask for tokens limited to what the service uses (pull_requests write is for the comments on a pull request: the panel and
+# the answers to commands; GitHub wants it for a comment on a pull request, not only issues write), for the one repository each is for (else a token carries everything
+# the app holds on every repository it is installed on). Writes are only allowed where the service writes (the others
+# are refused when the configuration is read); an installation that does not hold a named permission refuses the token.
+# app: {id: "6019425", key_file: /secrets/app-key.pem, login: "ci-autopilot[bot]", token_for_one_repository: true,
+#   token_permissions: {actions: write, checks: write, issues: write, pull_requests: write, statuses: read, contents: read, members: read, merge_queues: read, metadata: read}}
+relay_url: https://smee.io/rw7jJpIslkxQ5DI  # the host has no public name: deliveries come through this channel
+repos:
+  osac-project/osac-ci-rehearsal: {policy: .github/autopilot-poc.yml, ci_workflow: ci.yml}
+sweep_seconds: 300
+workers: 2
+dry_run: true  # P1: it logs what it would do and writes nothing
+history: {path: /data/history, keep_months: 18}  # the history log: one JSONL file per repository and month
+# cost: {tag_value: autopilot-trial, refresh_hours: 12}  # read the cost of the tagged resources from Cost Explorer (needs ce:GetCostAndUsage)
+# notify: {slack_webhook_file: /secrets/slack-webhook, repos: [osac-project/osac], kinds: [unit, integration, e2e, unknown], group_after: 3, group_minutes: 30}  # tell Slack when a queue entry fails (not for a conflict or a removal); also counted in /metrics and recorded in the history; add `bot: {token_file: ..., channel_id_file: ..., chai_user_id_file: ...}` to post with a Slack bot token and ask chai-bot, in a reply, to check the failure (see aws/README.md)
+# quarantine: {repo: osac-project/osac-test-infra, old_days: 30}  # watch the list of quarantined flaky tests (read-only, one request every 5 minutes): is it valid, what is on it, how old each entry is; the repository must be one of repos; the entries are counted by working group (bmaas, vmaas, core, maas, networking = wg-connectivity, storage, caas, metering, infra, else `other`): add `groups: {name: [other names of its owners]}` to replace that list
+# commands: answer `@ci-autopilot help | status | flake | retest` in the comments of a repository's pull requests: set `commands: true` on the repository (osac-project/osac-ci-rehearsal: {..., commands: true})

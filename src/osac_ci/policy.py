@@ -6,6 +6,7 @@ The model rejects unknown keys, so a typo is an error, not a silently ignored ru
 
 from __future__ import annotations
 
+import importlib
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +22,46 @@ from osac_ci.rules.labels import QUEUE_BLOCKING_LABELS, REQUIRED_LABELS
 _JOB_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _TIER = re.compile(r"^[a-z][a-z0-9-]{0,19}$")
 _WORKFLOW_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml")  # a file name of .github/workflows, never a path
+
+
+# The names of the two lines the service writes whatever a policy says: the gate a repository requires, and the sum of
+# its E2E suites. Another line of a policy (the Jira reference) may not take either name: both are one check of the
+# commit, and the last write would decide which line a person sees.
+GATE_CHECK = "CI Autopilot"
+E2E_CHECK = "E2E"
+
+
+def _nests_unbounded_repeat(pattern: str) -> bool:
+    """Whether a regular expression repeats something that already repeats without a bound, as ``(a+)+`` does: on a
+    near match such a pattern takes time that grows exponentially with the length of the text. Python's ``re`` has no
+    time limit, so a pattern like that is refused when the policy loads, which keeps a reviewed pattern from holding a
+    worker. (Ambiguity that is only polynomial is bounded by the cut of the title, see title_rule.)"""
+    # The parse tree is the only way to look inside a pattern; the modules are private to ``re`` (3.11 and later).
+    constants = importlib.import_module("re._constants")
+    parser = importlib.import_module("re._parser")
+
+    repeats = {constants.MAX_REPEAT, constants.MIN_REPEAT, getattr(constants, "POSSESSIVE_REPEAT", None)}
+
+    def walk(items: Any, inside: bool) -> bool:
+        for op, arguments in items:
+            if op in repeats:
+                _low, high, body = arguments
+                unbounded = high == constants.MAXREPEAT
+                if unbounded and inside:
+                    return True
+                if walk(body, inside or unbounded):
+                    return True
+            else:
+                for part in arguments if isinstance(arguments, (tuple, list)) else (arguments,):
+                    if isinstance(part, parser.SubPattern) and walk(part, inside):
+                        return True
+                    if isinstance(part, (tuple, list)):
+                        for sub in part:
+                            if isinstance(sub, parser.SubPattern) and walk(sub, inside):
+                                return True
+        return False
+
+    return walk(parser.parse(pattern), False)
 
 
 class PolicyError(ValueError):
@@ -394,6 +435,59 @@ class PathFilters(_Strict):
     filters: dict[str, tuple[str, ...]] = Field(default_factory=dict)
 
 
+class JiraReference(_Strict):
+    """The Jira reference of a pull request as a line of the controller (it replaces a workflow that makes it a check).
+
+    ``label``: Prow's jira plugin checks that the title names an existing Jira issue (``OSAC-1234:``) or says
+    ``NO-ISSUE:``, and sets a label on the pull request; the line is green when the label is there and waits for it
+    until it is. ``title``: for a repository without Prow, the line is green when the title starts with a key or
+    ``NO-ISSUE:``, and red when it does not. The line is part of the gate.
+
+    ``release_prefix``: a pull request against a release branch (``release-0.5``) must start its title with that
+    branch, ``[release-0.5] OSAC-1234: ...``, and one against any other branch must not start with such a prefix (see
+    ``title_rule``). Prow does not read a title with a prefix, so for a release pull request the title decides the
+    reference whatever the mode is. Off: the line judges the reference only."""
+
+    check: str = Field(default="Jira reference", min_length=1, max_length=100, description="Name of the line")
+    mode: Literal["label", "title"] = "label"
+    label: str = Field(default="jira/valid-reference", min_length=1, max_length=100)
+    title_pattern: str = Field(
+        default=r"(NO-ISSUE|[A-Z][A-Z0-9]*-[0-9]+): ", description="With mode title: what the title must start with"
+    )
+    release_prefix: bool = Field(
+        default=False, description="A release pull request names its branch in the title, any other has no such prefix"
+    )
+
+    @field_validator("title_pattern")
+    @classmethod
+    def _compiles(cls, value: str) -> str:
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"title_pattern is not a regular expression: {exc}") from exc
+        if _nests_unbounded_repeat(value):
+            raise ValueError(
+                "title_pattern repeats something that already repeats without a bound (such as (a+)+): on a title that "
+                "almost matches it takes exponential time. Bound the inner repeat or take the outer one away"
+            )
+        return value
+
+
+class Flakes(_Strict):
+    """Whether a failed job is this pull request's fault, judged from what the history of the service recorded about
+    the same job on other pull requests (see service/flakes.py). ``act: report`` only says it in the panel and the
+    history."""
+
+    window_days: int = Field(default=7, ge=1, le=14, description="How far back the history of the job is read")
+    infra_steps: tuple[str, ...] = Field(
+        default=(), description="Steps that set things up (an image build, a cluster install) rather than test"
+    )
+    min_runs: int = Field(default=5, ge=1, description="Runs of the job in the window below which there is no verdict")
+    other_prs: int = Field(default=2, ge=1, description="Other pull requests with the same failure that make a flake")
+    broken_prs: int = Field(default=3, ge=2, description="Other pull requests failing it, none passing: main broken")
+    act: Literal["report"] = "report"
+
+
 class Policy(_Strict):
     version: Literal[1]
     repo: str = Field(min_length=3)
@@ -409,6 +503,10 @@ class Policy(_Strict):
     jobs: dict[str, Job]
     # Who may skip every test of a pull request, and what a fast track may not touch (see FastTrack). Absent: nobody.
     fast_track: FastTrack | None = None
+    # The Jira reference as a line of the service (see JiraReference). Absent: no such line.
+    jira_reference: JiraReference | None = None
+    # Flake verdicts on failed jobs (see Flakes); they need the service's history. Absent: none.
+    flakes: Flakes | None = None
     # What the repository adds to the central rules of policy/flow.yml: only `checks.not_cheap_extra` (check names that
     # are not "cheap"). Anything else is refused when the policy loads.
     flow: dict[str, Any] | None = None
@@ -479,6 +577,22 @@ class Policy(_Strict):
         if job.locks is not None:
             return job.locks
         return () if job.needs_readiness else self.default_locks
+
+    @model_validator(mode="after")
+    def _the_jira_line_has_a_name_of_its_own(self) -> Policy:
+        if self.jira_reference is None:
+            return self
+        taken = {GATE_CHECK, E2E_CHECK, *(job.check for job in self.jobs.values())}
+        for extra in (self.override, self.trust):
+            if extra is not None:
+                taken.add(extra.check_name)
+        if self.jira_reference.check in taken:
+            raise ValueError(
+                f"jira_reference.check {self.jira_reference.check!r} is the name of another check of the service "
+                f"(the gate, the E2E sum, a job, the override or the authorization): it would overwrite that line "
+                f"on the commit. Choose a name of its own"
+            )
+        return self
 
     @model_validator(mode="after")
     def _jobs_use_known_filters(self) -> Policy:

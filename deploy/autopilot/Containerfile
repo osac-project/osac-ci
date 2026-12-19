@@ -1,0 +1,13 @@
+# The Autopilot service (proof of concept): osac-ci's own code in a small image. Built on the host from a commit of
+# osac-ci, run rootless by the host's `autopilot` user (see README.md). Only openssl is added, to sign the app's tokens.
+FROM docker.io/library/python:3.13-slim@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir uv==0.11.21
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY policy ./policy
+COPY src ./src
+RUN uv sync --locked --no-dev --no-cache
+ENV PATH=/app/.venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY --chmod=0755 deploy/autopilot/ecs-entrypoint.sh /app/ecs-entrypoint.sh
+ENTRYPOINT ["osac-ci", "serve", "--config", "/config/config.yml"]
