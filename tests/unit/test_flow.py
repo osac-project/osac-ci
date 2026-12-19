@@ -46,6 +46,13 @@ bot_approve:
   committer: web-flow
   dependency_file_names: [go.mod]
   dependency_file_patterns: ["Dockerfile*"]
+  fulfillment_weights:
+    repository: osac-project/osac
+    base: main
+    publisher: osac-ci[bot]
+    path: .github/scripts/fulfillment_it_weights.json
+    minimum: 0.1
+    maximum: 10.0
 repository_may_extend: [checks.not_cheap_extra]
 """
 

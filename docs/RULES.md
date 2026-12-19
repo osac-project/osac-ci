@@ -147,8 +147,13 @@ condition holds:
 - `Dockerfile*`
 - `requirements*.txt`
 
-A change to a workflow, a script or a source file is never approved without a person, whoever wrote it. The approval is
-for the exact head commit, so a later push drops it and the next sweep looks again.
+The weights publisher `osac-ci[bot]` is also eligible in `osac-project/osac`, targeting `main`
+from a same-repository branch, with one signed commit modifying only `.github/scripts/fulfillment_it_weights.json`. Every existing area is preserved;
+weights must be numbers from 0.1 to 10 with at most one decimal place. GitHub rejects
+self-approval: a pull request published by the OSAC CI app needs an independent review.
+
+A workflow, script or source change needs a person. Reviews cover the exact head commit; a later push drops the
+approval and the next sweep looks again.
 
 ## What a repository can and cannot change
 

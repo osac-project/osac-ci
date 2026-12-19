@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from osac_ci import yamlio
 
@@ -78,11 +78,34 @@ class Checks(_Strict):
         return _non_empty(v, "checks.not_cheap")
 
 
+class FulfillmentWeights(_Strict):
+    repository: str
+    base: str
+    publisher: str
+    path: str
+    minimum: float = Field(gt=0, allow_inf_nan=False)
+    maximum: float = Field(gt=0, allow_inf_nan=False)
+
+    @field_validator("repository", "base", "publisher", "path")
+    @classmethod
+    def _values(cls, v: str) -> str:
+        _non_empty((v,), "bot_approve.fulfillment_weights")
+        return v
+
+    @field_validator("publisher")
+    @classmethod
+    def _publisher(cls, v: str) -> str:
+        if not v.endswith("[bot]"):
+            raise ValueError("bot_approve.fulfillment_weights.publisher must be a bot account")
+        return v
+
+
 class BotApprove(_Strict):
     bots: tuple[str, ...]
     committer: str
     dependency_file_names: tuple[str, ...]
     dependency_file_patterns: tuple[str, ...]
+    fulfillment_weights: FulfillmentWeights
 
     @field_validator("bots")
     @classmethod

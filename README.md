@@ -264,7 +264,7 @@ If an external contributor's PR is made by a trusted bot (for example Dependabot
 | Authorizer | `src/osac_ci/authorize.py` | Handles `/ok-to-test <sha>` and `/override <sha> <reason>` comments. |
 | Report | `src/osac_ci/report.py`, `render.py` | A table of every open PR (markdown, HTML, JSON). |
 | E2E compare | `src/osac_ci/e2e_compare.py` | Sets the E2E start decision against what the current label-based flow did, on every open PR. |
-| Bot approval | `src/osac_ci/bot_approve.py` | Says whether a Dependabot or Konflux PR may be approved without a person (a dry run: it approves nothing). |
+| Bot approval | `src/osac_ci/bot_approve.py` | Checks dependency and Fulfillment weights updates against their central approval rules (dry run). |
 | E2E start | `src/osac_ci/e2e_start.py` | Says whether the full-install E2E should start for a PR now and why (a dry run: it starts nothing). |
 | Compare | `src/osac_ci/compare.py` | On every open PR, compares "OSAC CI says ready" with "every required check passed". |
 | Replay | `src/osac_ci/replay.py` | Compares the planner's answers with merged PRs. `parity/explained.yaml` lists signed-off disagreements. |
@@ -1009,7 +1009,7 @@ absent or skipped means the current flow has not started that suite, in progress
 `--branch` are compared, since that branch's rules decide what the cheap checks are. It reads the required
 checks once and about six requests per PR. A PR that cannot be read is its own row.
 
-### Approving dependency updates without a person (dry run)
+### Approving bot updates without a person (dry run)
 
 ```bash
 GH_TOKEN=$(gh auth token) uv run osac-ci bot-decide --repo osac-project/osac --number 1569
@@ -1019,13 +1019,13 @@ Dependabot and Konflux open many small pull requests that only move versions. Wi
 a person. `bot-decide` answers whether an automatic approval is safe, and says why not otherwise. It approves nothing
 and needs no policy file. The answer is `approve` only when everything holds on the exact head commit:
 
-- the PR is open, not a draft, and its author is a known bot account (`dependabot[bot]` or the Konflux app) of type Bot;
+- the PR is open, not a draft, and its author is a bot allowed by `bot_approve` in `policy/flow.yml`;
 - every commit is listed (a PR with more than 250 commits cannot be, so it is refused) and is a plain commit with one
   parent, authored by the bot, committed by the bot or by GitHub (`web-flow`), and carrying a valid signature. A person who
   adds a commit, rebases by hand, or presses "Update branch" breaks one of these, and then a person has to approve;
-- every changed file is a dependency file (`go.mod`, `go.sum`, `package.json`, lock files, `pyproject.toml`,
-  `Containerfile*`, `Dockerfile*`, `requirements*.txt`) and the files list is complete. A workflow, a script or a source
-  file is never approved, whoever wrote it.
+- the complete file list contains only dependency files, or one configured Fulfillment weights file modified by its
+  publisher in the configured repository and base, preserving every area with valid numeric weights (see `docs/RULES.md`).
+  Workflows, scripts and source files need a person; GitHub rejects the OSAC CI publisher's self-approval.
 
 Other answers: `skip-closed`, `skip-draft`, `skip-not-a-bot`, `refuse-commits` and `refuse-files` (every problem is
 listed, not only the first). The approval would have to be made for the head commit it was checked on, so a later push is

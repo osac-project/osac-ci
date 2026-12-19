@@ -78,9 +78,10 @@ def test_the_reads_use_the_apps_read_token_only_when_swept_from_another_reposito
     for name in ("list", "approve"):
         read = next(s for s in jobs[name]["steps"] if s.get("id") == "read-token")
         assert read["if"] == "steps.target.outputs.same != 'true'"
-        assert (
-            read["with"]["permission-pull-requests"] == "read"
-            and len([k for k in read["with"] if k.startswith("permission-")]) == 1
+        assert {k: v for k, v in read["with"].items() if k.startswith("permission-")} == (
+            {"permission-pull-requests": "read", "permission-contents": "read"}
+            if name == "approve"
+            else {"permission-pull-requests": "read"}
         )
     text = SWEEP.read_text(encoding="utf-8")
     assert text.count("${{ steps.read-token.outputs.token || github.token }}") == 3, "list, decide, approve read"

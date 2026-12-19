@@ -1,11 +1,11 @@
 ---
-# Shared workflow: approves dependency-update pull requests (Dependabot, Konflux) when no person needs to read them, as the
-# OSAC CI app (osac-ci[bot]). The answer is "approve" only when every commit is the bot's own, plain and signed, and every
-# changed file is a dependency file; a commit added by a person, a hand rebase, an "Update branch" merge, or a change to a
-# workflow or a script makes it refuse, and then a person approves as for any pull request. The approval is made for the
-# exact head commit that was checked, so a later push drops it (the repository dismisses stale approvals) and the next
-# sweep looks again. A repeated run does not stack approvals. Which bots, which files and which commits count are the
-# central rules in policy/flow.yml; no repository can change them.
+# Shared workflow: reviews dependency and Fulfillment weights updates as the OSAC CI app (osac-ci[bot]). The answer is
+# "approve" only when every commit is the bot's own, plain and signed, and every changed file fits its central rule.
+# A commit added by a person, a hand rebase, an "Update branch" merge, or a change to a workflow or a script makes it
+# refuse, and then a person approves as for any pull request. GitHub rejects self-approval.
+# The approval covers the exact head commit; a later push drops it and the next sweep checks again.
+# A repeated run does not stack approvals. Which bots, files and commits count are defined by policy/flow.yml;
+# each repository follows those central rules.
 #
 # A repository calls it from a scheduled workflow (every 15 minutes) and by hand: a run started by a pull request that
 # Dependabot opened gets only Dependabot's secrets, so the app's key would have to be given to Dependabot as well; a
@@ -31,7 +31,7 @@ on:
   workflow_call:
     inputs:
       number:
-        description: One pull request number (empty means every open dependency update)
+        description: One pull request number (empty means every eligible open bot update)
         type: string
         default: ""
       repo:
@@ -64,7 +64,7 @@ permissions: {}
 
 jobs:
   list:
-    name: List dependency updates
+    name: List bot updates
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -169,6 +169,7 @@ jobs:
           owner: ${{ steps.target.outputs.owner }}
           repositories: ${{ steps.target.outputs.name }}
           permission-pull-requests: read
+          permission-contents: read
       # The policy answer (commits and files) is needed before held runs are approved: the approval below starts the pull
       # request's CI, so a pull request the policy refuses must not get it. This only reads; it approves nothing. A
       # failure leaves no answer, and then no held run is approved.

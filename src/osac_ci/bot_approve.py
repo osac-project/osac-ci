@@ -1,4 +1,4 @@
-"""Bot approval: may a dependency-update pull request be approved without a person reading it?
+"""Bot approval: may a bot update be approved without a person reading it?
 
 Dependabot and Konflux open many small pull requests that only move versions. Under native GitHub approval each would
 need a person. This module answers, from the pull request and its commits, whether an automatic approval is safe, and
@@ -11,8 +11,9 @@ The answer is ``approve`` only when ALL of these hold on the exact head commit:
   plain commit (one parent: no merge commit), with the bot as its author, the bot itself or GitHub (``web-flow``) as its
   committer, and a valid signature. A person who adds a commit, rebases by hand, or presses "Update branch" breaks one
   of these, and then a person has to approve;
-* every changed file is a dependency file (manifests, lock files, container files) and the files list is complete. A
-  change to a workflow, a script or a source file is never approved here, whoever wrote it.
+* the complete files list holds only dependency files, or the configured publisher changes only Fulfillment weights
+  in the configured repository and base branch, with valid numeric values and every existing area preserved. A
+  change to a workflow, a script or a source file needs a person.
 
 The approval has to be made for the head commit it was checked on (the caller passes ``head_sha`` as the review's
 commit), so a later push is not covered by it, and the repository's own rule dismisses it. The author identity alone is
@@ -22,6 +23,7 @@ it were.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import posixpath
@@ -46,14 +48,15 @@ DEPENDENCY_FILE_PATTERNS = _RULES.dependency_file_patterns
 
 
 def list_bot_pulls(client: GitHubClient, repo: str) -> list[int]:
-    """The numbers of the open, non-draft pull requests whose author is one of the update bots (``BOTS``). Any other
+    """The numbers of the open, non-draft pull requests whose author is one of the configured update bots. Any other
     author is left out here, so a sweep never spends a runner on a pull request that could only be answered "not a
     bot"."""
     repo = check_repo(repo)
+    bots = (*BOTS, _RULES.fulfillment_weights.publisher) if repo == _RULES.fulfillment_weights.repository else BOTS
     found = [
         int(p["number"])
         for p in paginate(client, f"/repos/{repo}/pulls", params={"state": "open"})
-        if not p.get("draft") and (p.get("user") or {}).get("login") in BOTS
+        if not p.get("draft") and (p.get("user") or {}).get("login") in bots
     ]
     return sorted(found)
 
@@ -77,6 +80,16 @@ class Commit:
 
 
 @dataclass(frozen=True)
+class WeightUpdate:
+    repository: str
+    base: str
+    head_repository: str
+    modified: bool
+    before: Any
+    after: Any
+
+
+@dataclass(frozen=True)
 class Inputs:
     number: int
     head_sha: str
@@ -88,6 +101,7 @@ class Inputs:
     commits: tuple[Commit, ...]  # what the commits API listed
     files: tuple[str, ...]
     files_complete: bool
+    weights: WeightUpdate | None = None
 
 
 @dataclass(frozen=True)
@@ -135,15 +149,47 @@ def file_problems(inputs: Inputs) -> tuple[str, ...]:
     return tuple(f"{f} is not a dependency file" for f in inputs.files if not is_dependency_file(f))
 
 
+def weight_problems(inputs: Inputs) -> tuple[str, ...]:
+    rule = _RULES.fulfillment_weights
+    update = inputs.weights
+    if not inputs.files_complete or inputs.files != (rule.path,):
+        return (f"only {rule.path} may change",)
+    if update is None or (update.repository, update.base, update.head_repository) != (
+        rule.repository,
+        rule.base,
+        rule.repository,
+    ):
+        return (f"weights must come from a branch of {rule.repository} targeting {rule.base}",)
+    if not update.modified:
+        return ("the weights file must be modified, with its name preserved",)
+    before, after = update.before, update.after
+    if not isinstance(before, dict) or not before or not isinstance(after, dict) or not after:
+        return ("weights must be nonempty JSON objects",)
+    if not before.keys() <= after.keys():
+        return ("every existing area must be preserved",)
+    if any(not isinstance(area, str) or not area.startswith("area:") for area in after):
+        return ("weights must use area labels as keys",)
+    if any(
+        type(weight) not in (int, float) or not rule.minimum <= weight <= rule.maximum or round(weight, 1) != weight
+        for weights in (before, after)
+        for weight in weights.values()
+    ):
+        return (f"weights must be numbers from {rule.minimum:g} to {rule.maximum:g} with at most one decimal place",)
+    return ()
+
+
 def decide(inputs: Inputs, bots: Sequence[str] = BOTS) -> Decision:
     base: dict[str, Any] = {"number": inputs.number, "head_sha": inputs.head_sha}
     if inputs.state != "open":
         return Decision(action=Action.SKIP_CLOSED, reason="the pull request is not open", **base)
     if inputs.draft:
         return Decision(action=Action.SKIP_DRAFT, reason="the pull request is a draft", **base)
-    if inputs.author not in bots or inputs.author_type != "Bot":
+    weights = inputs.author == _RULES.fulfillment_weights.publisher
+    if (inputs.author not in bots and not weights) or inputs.author_type != "Bot":
         return Decision(action=Action.SKIP_NOT_A_BOT, reason=f"{inputs.author} is not a known update bot", **base)
     commits = commit_problems(inputs)
+    if weights and inputs.commit_count != 1:
+        commits += ("a weights update must contain exactly one commit",)
     if commits:
         return Decision(
             action=Action.REFUSE_COMMITS,
@@ -151,22 +197,33 @@ def decide(inputs: Inputs, bots: Sequence[str] = BOTS) -> Decision:
             problems=commits,
             **base,
         )
-    files = file_problems(inputs)
+    files = weight_problems(inputs) if weights else file_problems(inputs)
     if files:
         return Decision(
             action=Action.REFUSE_FILES,
-            reason="the change is not only dependency files: a person has to approve",
+            reason="the weights update is outside its rule: a person has to approve"
+            if weights
+            else "the change is not only dependency files: a person has to approve",
             problems=files,
             **base,
         )
     return Decision(
         action=Action.APPROVE,
-        reason=f"{inputs.commit_count} commit(s) all from {inputs.author}, signed, and only dependency files changed",
+        reason=f"one signed commit from {inputs.author}, changing only valid Fulfillment weights"
+        if weights
+        else f"{inputs.commit_count} commit(s) all from {inputs.author}, signed, and only dependency files changed",
         **base,
     )
 
 
 # reading GitHub -------------------------------------------------------------------------------------------------
+
+
+def _read_weights(client: GitHubClient, repo: str, ref: str) -> Any:
+    raw = get(client, f"/repos/{repo}/contents/{_RULES.fulfillment_weights.path}", {"ref": ref})
+    if not isinstance(raw, dict) or raw.get("type") != "file" or raw.get("encoding") != "base64":
+        raise ValueError("the weights file could not be read as base64 file contents")
+    return json.loads(base64.b64decode("".join(raw["content"].split()), validate=True))
 
 
 def fetch_inputs(client: GitHubClient, repo: str, number: int) -> Inputs:
@@ -189,11 +246,29 @@ def fetch_inputs(client: GitHubClient, repo: str, number: int) -> Inputs:
             )
     files: list[str] = []
     listed = 0
+    modified_weights = False
     for raw in paginate(client, f"{base}/pulls/{number}/files"):
         listed += 1
         files.append(str(raw["filename"]))
+        if raw["filename"] == _RULES.fulfillment_weights.path:
+            modified_weights = raw.get("status") == "modified" and not raw.get("previous_filename")
         if raw.get("previous_filename"):
             files.append(str(raw["previous_filename"]))
+    weights = None
+    rule = _RULES.fulfillment_weights
+    if user.get("login") == rule.publisher:
+        target = pr.get("base") or {}
+        head_repository = (pr["head"].get("repo") or {}).get("full_name", "")
+        before = after = None
+        if (
+            (repo, target.get("ref"), head_repository) == (rule.repository, rule.base, rule.repository)
+            and files == [rule.path]
+            and modified_weights
+            and count == 1
+        ):
+            before = _read_weights(client, repo, str(target["sha"]))
+            after = _read_weights(client, repo, str(pr["head"]["sha"]))
+        weights = WeightUpdate(repo, str(target.get("ref", "")), str(head_repository), modified_weights, before, after)
     # Everything above must describe the same head commit. A push while the pull request was being read would mix the
     # commits or files of one head with the sha of another, so a change of head (or a commit list that does not end at
     # the head) is an error, never an answer.
@@ -215,6 +290,7 @@ def fetch_inputs(client: GitHubClient, repo: str, number: int) -> Inputs:
         commits=tuple(commits),
         files=tuple(files),
         files_complete=listed < MAX_FILES,
+        weights=weights,
     )
 
 

@@ -499,7 +499,7 @@ A repository does not have to carry the workflows that only keep things in order
 repositories listed in them, from the default branch (a schedule always runs there), so a change needs the review of
 `@osac-project/wg-infra` like any rule:
 
-* `sweep-bots.yml` approves the dependency updates of `osac` and `osac-test-infra` (it replaces their `bot-approve.yml`,
+* `sweep-bots.yml` reviews dependency and Fulfillment weights updates of `osac` and `osac-test-infra` (it replaces their `bot-approve.yml`,
   and its schedule is the same, every 15 minutes). It calls `bot-sweep.yml` with `repo`, and the tokens of the OSAC CI app
   are then made for that repository only.
 * `clean-service-runs.yml` deletes, in the repositories of its matrix, the finished runs of `e2e-pr.yml`,
